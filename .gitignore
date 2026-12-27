@@ -1,0 +1,45 @@
+# Environment
+.venv/
+.env
+.env.local
+*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Playwright
+apps/web/playwright-report/
+apps/web/test-results/
+apps/web/blob-report/
+
+# Generated static asset (copied from node_modules by predev/prebuild)
+apps/web/public/maplibre-gl-worker.mjs
+
+# Runtime data (raw GRIB, processed datasets, local DB)
+data/
+!data/.gitkeep
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+docs/
+NWI_Architectural_Documentation.docx
+NWI_Design_Methodology.docx
+NWI_Implementation_Plan.docx
+NWI_Product_Requirements_Document.docx

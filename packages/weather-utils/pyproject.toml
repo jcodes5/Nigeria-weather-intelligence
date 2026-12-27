@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nwi-core"
+version = "0.1.0"
+description = "Shared configuration, science, storage, database and provenance utilities for Nigeria Weather Intelligence."
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "sqlalchemy>=2.0",
+  "alembic>=1.13",
+  "numpy>=1.26",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+azure = ["azure-storage-blob>=12.20", "azure-identity>=1.16"]
+all = ["psycopg[binary]>=3.1", "azure-storage-blob>=12.20", "azure-identity>=1.16"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nwi_core*"]

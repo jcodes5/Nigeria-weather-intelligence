@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nwi-ingestion"
+version = "0.1.0"
+description = "Forecast cycle discovery, download and GRIB validation for NWI."
+requires-python = ">=3.11"
+dependencies = [
+  "nwi-core",
+  "requests>=2.31",
+  "eccodes>=2.35",
+]
+
+[project.scripts]
+nwi-ingest = "nwi_ingestion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nwi_ingestion*"]

@@ -1,0 +1,214 @@
+{
+  "version": "0.1.0",
+  "map_frame_step_hours": 3,
+  "models": {
+    "gfs": {
+      "id": "gfs",
+      "name": "NOAA GFS",
+      "long_name": "NOAA/NCEP Global Forecast System (0.25°)",
+      "provider": "NOAA/NCEP",
+      "resolution_deg": 0.25,
+      "cycle_hours_utc": [0, 6, 12, 18],
+      "native_step_cadence_minutes": 60,
+      "map_step_cadence_minutes": 180,
+      "licence": "Public domain (U.S. Government work)",
+      "attribution": "NOAA/NCEP Global Forecast System (GFS), accessed via NOMADS (nomads.ncep.noaa.gov)",
+      "terms_url": "https://www.nco.ncep.noaa.gov/pmb/products/gfs/",
+      "access_url": "https://nomads.ncep.noaa.gov/",
+      "source_variables": "2 m temperature, 2 m relative humidity, 10 m wind components, surface total precipitation (APCP)",
+      "notes": "Subset to the Nigeria window via the NOMADS GRIB filter service. Hourly steps to 48 h are ingested in the first milestone."
+    },
+    "ecmwf": {
+      "id": "ecmwf",
+      "name": "ECMWF IFS",
+      "long_name": "ECMWF IFS Open Data (0.25°)",
+      "provider": "ECMWF",
+      "resolution_deg": 0.25,
+      "cycle_hours_utc": [0, 6, 12, 18],
+      "native_step_cadence_minutes": 180,
+      "map_step_cadence_minutes": 180,
+      "licence": "Creative Commons Attribution 4.0 International (CC BY 4.0)",
+      "attribution": "This data/output is based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF)",
+      "terms_url": "https://apps.ecmwf.int/datasets/licences/general/",
+      "access_url": "https://www.ecmwf.int/en/forecasts/datasets/open-data",
+      "source_variables": "2 m temperature, 2 m dewpoint temperature, 10 m wind components, total precipitation (tp)",
+      "notes": "Selected surface messages fetched via HTTP range requests from ECMWF Open Data GRIB2 files. 2 m relative humidity is derived from 2 m temperature and dewpoint (Magnus formula); it is not a direct ECMWF output variable."
+    }
+  },
+  "parameters": {
+    "temperature_2m": {
+      "id": "temperature_2m",
+      "display_name": "Temperature (2 m)",
+      "short_name": "Temperature",
+      "units": "°C",
+      "kind": "instantaneous",
+      "level": "2 m above ground",
+      "description": "Air temperature 2 metres above the surface.",
+      "provenance_note": "Converted from kelvin (K) by subtracting 273.15.",
+      "sources": {
+        "gfs": {"grib_short_name": "2t", "native_units": "K", "conversion": "kelvin_to_celsius"},
+        "ecmwf": {"grib_short_name": "2t", "native_units": "K", "conversion": "kelvin_to_celsius"}
+      },
+      "map_layer": true,
+      "rounding": 1,
+      "display": {"unit": "°C", "factor": 1.0, "decimals": 1},
+      "scale": {
+        "type": "linear",
+        "units": "°C",
+        "domain": [10, 46],
+        "stops": [
+          [10, "#1e3a8a"],
+          [16, "#1d6fb8"],
+          [22, "#2aa7a0"],
+          [28, "#d9c95a"],
+          [33, "#f2994a"],
+          [38, "#e05a33"],
+          [46, "#9f1a3a"]
+        ]
+      }
+    },
+    "relative_humidity_2m": {
+      "id": "relative_humidity_2m",
+      "display_name": "Relative humidity (2 m)",
+      "short_name": "Humidity",
+      "units": "%",
+      "kind": "instantaneous",
+      "level": "2 m above ground",
+      "description": "Relative humidity of the air 2 metres above the surface.",
+      "provenance_note": "GFS: direct 2 m relative humidity field (2r). ECMWF: derived from 2 m temperature and 2 m dewpoint using the Magnus formula (documented derived variable; not a direct ECMWF output).",
+      "sources": {
+        "gfs": {"grib_short_name": "2r", "native_units": "%", "conversion": "identity"},
+        "ecmwf": {"grib_short_name": "2d", "native_units": "K", "conversion": "magnus_rh_from_t_dewpoint", "companion": "2t"}
+      },
+      "map_layer": true,
+      "rounding": 1,
+      "display": {"unit": "%", "factor": 1.0, "decimals": 0},
+      "scale": {
+        "type": "linear",
+        "units": "%",
+        "domain": [0, 100],
+        "stops": [
+          [0, "#7c5a3a"],
+          [25, "#c2a36b"],
+          [50, "#d9e2c4"],
+          [70, "#7ac9c0"],
+          [85, "#3a8fc4"],
+          [100, "#1f4f9c"]
+        ]
+      }
+    },
+    "wind_speed_10m": {
+      "id": "wind_speed_10m",
+      "display_name": "Wind speed (10 m)",
+      "short_name": "Wind speed",
+      "units": "m/s",
+      "kind": "instantaneous",
+      "level": "10 m above ground",
+      "description": "Horizontal wind speed at 10 metres, derived from the eastward and northward wind components.",
+      "provenance_note": "Derived as sqrt(u10^2 + v10^2) from provider 10 m wind components (m/s). UI displays km/h using the factor 3.6; the API returns canonical m/s.",
+      "sources": {
+        "gfs": {"grib_short_name": "10u/10v", "native_units": "m s**-1", "conversion": "wind_speed_from_components"},
+        "ecmwf": {"grib_short_name": "10u/10v", "native_units": "m s**-1", "conversion": "wind_speed_from_components"}
+      },
+      "map_layer": true,
+      "companion": "wind_direction_10m",
+      "companion_label": "Flow arrows show the direction the wind is blowing toward.",
+      "rounding": 1,
+      "display": {"unit": "km/h", "factor": 3.6, "decimals": 0},
+      "scale": {
+        "type": "linear",
+        "units": "m/s",
+        "domain": [0, 18],
+        "stops": [
+          [0, "#1f3b5c"],
+          [3, "#2b7bba"],
+          [6, "#35b5b0"],
+          [9, "#9fd66b"],
+          [12, "#f2d14b"],
+          [15, "#f28c38"],
+          [18, "#e04b3a"]
+        ]
+      }
+    },
+    "wind_direction_10m": {
+      "id": "wind_direction_10m",
+      "display_name": "Wind direction (10 m)",
+      "short_name": "Wind direction",
+      "units": "degrees",
+      "kind": "instantaneous",
+      "level": "10 m above ground",
+      "description": "Meteorological wind direction at 10 metres: the direction the wind is blowing FROM, in degrees clockwise from true north (0° = from north, 90° = from east).",
+      "provenance_note": "Derived from 10 m wind components: (270 - atan2(v, u) * 180/pi) mod 360. Flow-toward direction used for map arrows is (direction + 180) mod 360.",
+      "sources": {
+        "gfs": {"grib_short_name": "10u/10v", "native_units": "m s**-1", "conversion": "wind_direction_from_components"},
+        "ecmwf": {"grib_short_name": "10u/10v", "native_units": "m s**-1", "conversion": "wind_direction_from_components"}
+      },
+      "map_layer": false,
+      "rounding": 0,
+      "display": {"unit": "°", "factor": 1.0, "decimals": 0},
+      "scale": null
+    },
+    "precipitation_interval_mm": {
+      "id": "precipitation_interval_mm",
+      "display_name": "Precipitation (step interval)",
+      "short_name": "Precipitation",
+      "units": "mm",
+      "kind": "accumulation",
+      "level": "surface",
+      "description": "Total precipitation accumulated over the interval ending at the forecast valid time. The interval length equals the model's native step cadence (1 hour for GFS, 3 hours for ECMWF) and is reported with every value. This is an accumulation, not a rate and not a probability.",
+      "provenance_note": "GFS APCP is accumulated from the start of each provider window (e.g. 0-3 h, 0-6 h, 6-9 h); GFS hourly interval totals are derived by subtracting consecutive running accumulations where the provider window starts before the interval (never zero-filled; missing inputs yield missing output). ECMWF tp is accumulated from forecast step 0; 3-hourly interval totals are derived by subtracting the previous 3-hourly cumulative value. kg m**-2 is numerically equal to mm.",
+      "sources": {
+        "gfs": {"grib_short_name": "tp", "native_units": "kg m**-2", "conversion": "interval_from_step_accumulation"},
+        "ecmwf": {"grib_short_name": "tp", "native_units": "m", "conversion": "interval_from_cumulative_m"}
+      },
+      "map_layer": false,
+      "rounding": 2,
+      "display": {"unit": "mm", "factor": 1.0, "decimals": 1},
+      "scale": null
+    },
+    "precipitation_3h": {
+      "id": "precipitation_3h",
+      "display_name": "Precipitation (3-hour accumulation)",
+      "short_name": "Rainfall",
+      "units": "mm / 3 h",
+      "kind": "accumulation",
+      "level": "surface",
+      "description": "Total precipitation accumulated during the 3 hours ending at the forecast valid time. Compatible across GFS and ECMWF; it is not a rate and not a probability of precipitation.",
+      "provenance_note": "ECMWF: native 3-hour accumulation derived from the cumulative tp field. GFS: sum of the three consecutive 1-hour interval accumulations covering the same 3-hour window. Missing if any required interval is missing.",
+      "sources": {
+        "gfs": {"grib_short_name": "tp", "native_units": "kg m**-2", "conversion": "three_hour_sum_from_hourly_intervals"},
+        "ecmwf": {"grib_short_name": "tp", "native_units": "m", "conversion": "three_hour_interval_from_cumulative_m"}
+      },
+      "map_layer": true,
+      "accumulation_hours": 3,
+      "rounding": 2,
+      "display": {"unit": "mm", "factor": 1.0, "decimals": 1},
+      "scale": {
+        "type": "thresholds",
+        "units": "mm / 3 h",
+        "zero": {"label": "Dry (< 0.1 mm)", "max": 0.1},
+        "bands": [
+          {"min": 0.1, "max": 1, "color": "#7dd3fc", "label": "0.1 – 1"},
+          {"min": 1, "max": 3, "color": "#38bdf8", "label": "1 – 3"},
+          {"min": 3, "max": 10, "color": "#2563eb", "label": "3 – 10"},
+          {"min": 10, "max": 25, "color": "#14b8a6", "label": "10 – 25"},
+          {"min": 25, "max": 50, "color": "#facc15", "label": "25 – 50"},
+          {"min": 50, "max": 100, "color": "#f97316", "label": "50 – 100"},
+          {"min": 100, "max": null, "color": "#dc2626", "label": "100+"}
+        ]
+      }
+    }
+  },
+  "map_layers": [
+    "temperature_2m",
+    "precipitation_3h",
+    "wind_speed_10m",
+    "relative_humidity_2m"
+  ],
+  "compare_parameters": [
+    "temperature_2m",
+    "relative_humidity_2m",
+    "wind_speed_10m",
+    "precipitation_3h"
+  ]
+}

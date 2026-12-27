@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nwi-scheduling"
+version = "0.1.0"
+description = "NWI pipeline orchestrator: ingest, validate, process and publish forecast cycles."
+requires-python = ">=3.11"
+dependencies = [
+  "nwi-core",
+  "nwi-ingestion",
+  "nwi-processing",
+]
+
+[project.scripts]
+nwi-pipeline = "nwi_scheduling.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nwi_scheduling*"]

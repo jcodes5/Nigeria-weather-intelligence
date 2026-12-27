@@ -1,0 +1,145 @@
+# Local/self-hosted NWI stack: PostgreSQL/PostGIS, Azurite (Azure Blob API),
+# Alembic migrations, API, web, and an opt-in pipeline scheduler worker.
+#
+#   docker compose up --build                  # db + storage + migrate + api + web
+#   docker compose --profile worker up --build # also run the scheduler loop
+#
+# All credentials below are local development defaults. Never reuse them in
+# production; override via environment/.env. No Azure resources are created.
+
+name: nwi
+
+x-api-env: &api-env
+  NWI_ENV: ${NWI_ENV:-development}
+  NWI_DATA_DIR: /data
+  NWI_DATABASE_URL: postgresql+psycopg://nwi:${POSTGRES_PASSWORD:-nwi_local_dev_password}@postgres:5432/nwi
+  NWI_DATABASE_AUTO_CREATE: "false"
+  NWI_GEOGRAPHY_DIR: /app/datasets/geography
+  NWI_PARAMETER_CONFIG: /app/datasets/parameter-config/parameters.json
+  NWI_STORAGE_DRIVER: ${NWI_STORAGE_DRIVER:-azure_blob}
+  NWI_AZURE_STORAGE_CONNECTION_STRING: ${NWI_AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
+  NWI_AZURE_STORAGE_CONTAINER: ${NWI_AZURE_STORAGE_CONTAINER:-nwi-data}
+  NWI_AZURE_STORAGE_PREFIX: ${NWI_AZURE_STORAGE_PREFIX:-local}
+  NWI_LOG_JSON: "true"
+  NWI_LOG_LEVEL: ${NWI_LOG_LEVEL:-INFO}
+  NWI_API_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: nwi
+      POSTGRES_USER: nwi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nwi_local_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - nwi-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nwi -d nwi"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: "azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --location /data --skipApiVersionCheck"
+    ports:
+      - "10000:10000"
+    volumes:
+      - nwi-azurite:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment: *api-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment: *api-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      azurite:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        NWI_API_INTERNAL_URL: http://api:8000
+    environment:
+      NODE_ENV: production
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://127.0.0.1:3000/', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["nwi-pipeline", "loop"]
+    environment: *api-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      azurite:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  nwi-pgdata:
+  nwi-azurite:

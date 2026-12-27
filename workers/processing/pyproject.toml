@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nwi-processing"
+version = "0.1.0"
+description = "GRIB decoding, Nigeria subsetting, normalization, derived fields, statistics and publication for NWI."
+requires-python = ">=3.11"
+dependencies = [
+  "nwi-core",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "xarray>=2024.1",
+  "cfgrib>=0.9.15",
+  "eccodes>=2.35",
+  "shapely>=2.0",
+]
+
+[project.scripts]
+nwi-process = "nwi_processing.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nwi_processing*"]

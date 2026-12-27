@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nwi-api"
+version = "0.1.0"
+description = "Nigeria Weather Intelligence versioned REST API (FastAPI)."
+requires-python = ">=3.11"
+dependencies = [
+  "nwi-core",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "xarray>=2024.1",
+  "sqlalchemy>=2.0",
+]
+
+[project.scripts]
+nwi-api = "nwi_api.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nwi_api*"]
