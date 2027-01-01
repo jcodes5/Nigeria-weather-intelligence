@@ -3,12 +3,12 @@
 # NWI_API_INTERNAL_URL is baked into the Next.js rewrite manifest at build time;
 # the default targets the compose API service name.
 
-FROM node:22-alpine AS deps
+FROM node:26-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
 ARG NWI_API_INTERNAL_URL=http://api:8000
 ENV NWI_API_INTERNAL_URL=${NWI_API_INTERNAL_URL} \
@@ -17,7 +17,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
