@@ -25,6 +25,7 @@ COPY apps/api ./apps/api
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY datasets ./datasets
+COPY scripts/provision_db_role.py ./scripts/provision_db_role.py
 
 # Install local packages in dependency order. The [all] extra covers the
 # PostgreSQL driver and Azure Blob/Identity clients for the container stack.

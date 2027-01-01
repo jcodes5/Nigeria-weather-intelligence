@@ -27,8 +27,8 @@ from nwi_core.storage import ObjectStorage, get_storage
 from nwi_core.timeutil import ensure_utc, format_cycle_id, iso_utc, utcnow
 
 from .base import ForecastProviderError
-from .ecmwf import ECMWF_STEP_HOURS, EcmwfProvider
-from .gfs import GfsProvider
+from .ecmwf import EcmwfProvider, ecmwf_planned_steps
+from .gfs import GfsProvider, gfs_planned_steps
 from .http import HttpClient
 from .validation import ManifestError, validate_and_build_manifest
 
@@ -43,10 +43,24 @@ def make_provider(model_id: str, settings: Settings, http: HttpClient):
     raise ValueError(f"Unsupported model: {model_id}")
 
 
+def native_steps_for_model(model_id: str, lead_hours: int) -> list[int]:
+    if model_id == "gfs":
+        return gfs_planned_steps(lead_hours)
+    if model_id == "ecmwf":
+        return ecmwf_planned_steps(lead_hours)
+    raise ValueError(f"Unsupported model: {model_id}")
+
+
 def map_steps_for_model(model_id: str, lead_hours: int) -> list[int]:
-    cadence = 1 if model_id == "gfs" else ECMWF_STEP_HOURS
+    """Map frames are every native step that falls on the 3-hourly grid.
+
+    GFS 0..120 hourly -> 3-hourly frames; GFS 123..168 3-hourly -> every frame.
+    ECMWF 0..144 3-hourly -> every native step; ECMWF 150..168 6-hourly steps
+    are kept as native frames (weather layers available, 3 h precipitation
+    unavailable) rather than inventing missing 3-hourly steps.
+    """
+    steps = native_steps_for_model(model_id, lead_hours)
     frame_step = 3
-    steps = list(range(0, lead_hours + 1, cadence))
     return [s for s in steps if s % frame_step == 0]
 
 
@@ -197,7 +211,10 @@ def ingest_model(
             session.add(job)
             job_id = job.id
 
-        log(f"[{model_id}] ingesting {run_id} (lead {lead_hours} h, {len(native_steps)} native steps)")
+        log(
+            f"[{model_id}] ingesting {run_id} (lead {lead_hours} h, "
+            f"{len(native_steps)} native steps, {len(map_steps_for_model(model_id, lead_hours))} map frames)"
+        )
         try:
             artifacts = provider.fetch_cycle(init_time, lead_hours, storage, log=log)
 

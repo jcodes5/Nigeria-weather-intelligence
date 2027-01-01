@@ -9,6 +9,10 @@ import { locationQuery, useApp } from "@/components/Providers";
 import { FreshnessBadge } from "@/components/StatusBadge";
 import { useApi } from "@/lib/api";
 import {
+  cadenceSegmentsLabel,
+  horizonLabel,
+} from "@/lib/cadence";
+import {
   buildHourlyChartOption,
   type HourlyChartMode,
 } from "@/lib/chartOptions";
@@ -27,8 +31,8 @@ import type {
 } from "@/lib/types";
 
 const MODELS = [
-  { id: "gfs", label: "NOAA GFS", cadence: "1-hour native steps" },
-  { id: "ecmwf", label: "ECMWF IFS", cadence: "3-hour native steps" },
+  { id: "gfs", label: "NOAA GFS", cadence: "1-hour to 120 h, then 3-hour native steps" },
+  { id: "ecmwf", label: "ECMWF IFS", cadence: "3-hour to 144 h, then 6-hour native steps" },
 ] as const;
 
 type ModelChoice = (typeof MODELS)[number]["id"];
@@ -60,6 +64,7 @@ export default function ForecastPage() {
     if (!hourly.data) return null;
     return buildHourlyChartOption(chartMode, hourly.data.series, {
       cadenceHours: hourly.data.cadence_hours,
+      mixedCadence: (hourly.data.cadence_segments?.length ?? 0) > 1,
     });
   }, [chartMode, hourly.data]);
 
@@ -72,6 +77,14 @@ export default function ForecastPage() {
   const activeModel = MODELS.find((m) => m.id === model) ?? MODELS[0];
   const provenance = hourly.data?.provenance ?? point.data?.provenance ?? null;
   const current = point.data?.current ?? null;
+  const cadenceLabel = hourly.data
+    ? cadenceSegmentsLabel(hourly.data.cadence_segments, hourly.data.cadence_hours)
+    : activeModel.cadence;
+  const lastLead =
+    hourly.data?.series?.[hourly.data.series.length - 1]?.lead_hours ??
+    provenance?.lead_hours ??
+    null;
+  const horizon = horizonLabel(lastLead);
   const precipInfo = (hourly.data?.precipitation ?? point.data?.precipitation ?? {}) as Record<
     string,
     unknown
@@ -110,7 +123,7 @@ export default function ForecastPage() {
               </button>
             ))}
           </div>
-          <span className="pill">{activeModel.cadence}</span>
+          <span className="pill">{cadenceLabel}</span>
           <span className="card__note">Use the search box above to choose another state, city or town.</span>
         </div>
       </div>
@@ -190,13 +203,13 @@ export default function ForecastPage() {
                       ? "—"
                       : formatNumber(current.precipitation_interval_mm, 2)}
                     {current.precipitation_interval_mm !== null ? (
-                      <small>mm / {hourly.data.cadence_hours} h</small>
+                      <small>mm / {current.interval_hours ?? hourly.data.cadence_hours} h</small>
                     ) : null}
                   </span>
                   <span className="stat__sub">
                     {current.precipitation_interval_mm === null
                       ? "Not defined at step 0 h: accumulation intervals need a start and end time."
-                      : `Accumulation over the ${hourly.data.cadence_hours} h ending at this valid time`}
+                      : `Accumulation over the ${current.interval_hours ?? hourly.data.cadence_hours} h ending at this valid time`}
                   </span>
                 </div>
               </div>
@@ -208,14 +221,14 @@ export default function ForecastPage() {
 
           <div className="grid grid--forecast">
             <div className="stack">
-              <section className="card" aria-label="Hourly forecast chart">
+              <section className="card" aria-label="Native-step forecast chart">
                 <div className="card__head">
                   <div>
-                    <h2 className="card__title">Hourly forecast — next 48 hours</h2>
+                    <h2 className="card__title">Native-step forecast — next {horizon}</h2>
                     <p className="card__note">{hourly.data.cadence_note}</p>
                   </div>
                   <span className="pill">
-                    {activeModel.label} · {hourly.data.cadence_hours === 1 ? "hourly" : `${hourly.data.cadence_hours}-hourly`}
+                    {activeModel.label} · {cadenceLabel}
                   </span>
                 </div>
 
@@ -246,15 +259,15 @@ export default function ForecastPage() {
                     <Chart
                       option={chartOption}
                       height={300}
-                      ariaLabel={`${CHART_TABS.find((t) => t.id === chartMode)?.label ?? chartMode} forecast chart for ${location.name} from ${activeModel.label}, ${hourly.data.cadence_hours}-hourly native steps over 48 hours. Values in the accessible table below.`}
+                      ariaLabel={`${CHART_TABS.find((t) => t.id === chartMode)?.label ?? chartMode} forecast chart for ${location.name} from ${activeModel.label}, native model steps (${cadenceLabel}) over the next ${horizon}. Values in the accessible table below.`}
                     />
                   ) : null}
                 </div>
                 {chartMode === "precipitation" ? (
                   <p className="card__note" style={{ marginTop: 6 }}>
-                    Bars show precipitation accumulated over each native{" "}
-                    {hourly.data.cadence_hours}-hour interval, ending at the valid time. Step 0 h has
-                    no interval and is shown as missing — it is not zero.
+                    Bars show precipitation accumulated over each native step interval (shown per
+                    row in the table), ending at the valid time. Step 0 h has no interval and is
+                    shown as missing — it is not zero.
                   </p>
                 ) : null}
 
@@ -267,25 +280,23 @@ export default function ForecastPage() {
                   <div
                     className="table-wrap"
                     role="region"
-                    aria-label={`${location.display_name} · ${activeModel.label} · native ${hourly.data.cadence_hours}-hourly steps`}
+                    aria-label={`${location.display_name} · ${activeModel.label} · native steps (${cadenceLabel})`}
                     tabIndex={0}
                   >
                     <table className="data-table">
                       <caption>
-                        {location.display_name} · {activeModel.label} · native{" "}
-                        {hourly.data.cadence_hours}-hourly steps
+                        {location.display_name} · {activeModel.label} · native steps ({cadenceLabel})
                       </caption>
                       <thead>
                         <tr>
                           <th scope="col">Valid (WAT)</th>
                           <th scope="col">Lead</th>
+                          <th scope="col">Interval</th>
                           <th scope="col">Temp °C</th>
                           <th scope="col">RH %</th>
                           <th scope="col">Wind km/h</th>
                           <th scope="col">Dir (from)</th>
-                          <th scope="col">
-                            Precip mm / {hourly.data.cadence_hours} h
-                          </th>
+                          <th scope="col">Precip mm / interval</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -293,6 +304,7 @@ export default function ForecastPage() {
                           <tr key={entry.lead_hours}>
                             <th scope="row">{formatWat(entry.valid_time)}</th>
                             <td>{entry.lead_hours} h</td>
+                            <td>{entry.interval_hours} h</td>
                             <td className={entry.temperature_2m === null ? "is-missing" : undefined}>
                               {entry.temperature_2m === null
                                 ? "No data"
@@ -415,8 +427,8 @@ export default function ForecastPage() {
                           </div>
                           {day.precipitation_complete ? (
                             <p className="precip-unavailable">
-                              Exact total from native {day.sampling_cadence_hours}-hour accumulations
-                              covering 24 of 24 hours.
+                              Exact total from native accumulation intervals covering 24 of 24
+                              hours.
                             </p>
                           ) : (
                             <p className="precip-unavailable">
@@ -496,9 +508,8 @@ export default function ForecastPage() {
                 <ul className="note-list">
                   <li>
                     <strong>Native steps only.</strong>{" "}
-                    {model === "ecmwf"
-                      ? "ECMWF IFS open data in this milestone provides 3-hourly steps. Intermediate hours are not available and are not implied or interpolated in time."
-                      : "GFS provides hourly steps from 0 to 48 h, so every hour is shown."}
+                    {hourly.data?.cadence_note ??
+                      `${activeModel.label} native model steps are shown; intermediate hours are not implied or interpolated in time.`}
                   </li>
                   <li>
                     <strong>Accumulations, not rates.</strong>{" "}

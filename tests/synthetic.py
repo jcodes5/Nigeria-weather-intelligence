@@ -18,6 +18,7 @@ import numpy as np
 import xarray as xr
 from fastapi.testclient import TestClient
 
+from nwi_core.cadence import cadence_segments, step_intervals_hours
 from nwi_core.config import REPO_ROOT, Settings
 from nwi_core.db import (
     RUN_FAILED,
@@ -79,14 +80,34 @@ SUPERSEDED_INIT = datetime(2026, 12, 27, 6, 0, tzinfo=UTC)
 FAILED_RUN_ID = "gfs-20261220T00Z"
 FAILED_INIT = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
 
+def synthetic_native_steps(model_id: str, horizon_hours: int = 48) -> list[int]:
+    """Native step schedule matching providers (48 h legacy default or 168 h)."""
+    if horizon_hours <= 0:
+        raise ValueError("horizon_hours must be positive")
+    if model_id == "gfs":
+        if horizon_hours <= 120:
+            return list(range(0, horizon_hours + 1, 1))
+        return list(range(0, 121, 1)) + list(range(123, horizon_hours + 1, 3))
+    if model_id == "ecmwf":
+        if horizon_hours <= 144:
+            return list(range(0, horizon_hours + 1, 3))
+        return list(range(0, 145, 3)) + list(range(150, horizon_hours + 1, 6))
+    raise ValueError(f"Unsupported model: {model_id}")
+
+
+def synthetic_frame_steps(native_steps: list[int]) -> list[int]:
+    return [step for step in native_steps if step % 3 == 0]
+
+
 NATIVE_STEPS: dict[str, list[int]] = {
-    "gfs": list(range(0, 49, 1)),
-    "ecmwf": list(range(0, 49, 3)),
+    "gfs": synthetic_native_steps("gfs", 48),
+    "ecmwf": synthetic_native_steps("ecmwf", 48),
 }
 FRAME_STEPS: list[int] = list(range(0, 49, 3))
 CADENCE: dict[str, int] = {"gfs": 1, "ecmwf": 3}
 BASE_T: dict[str, float] = {"gfs": 25.0, "ecmwf": 24.0}
 PRECIP_PER_INTERVAL: dict[str, float] = {"gfs": 0.5, "ecmwf": 1.2}
+PRECIP_PER_HOUR: dict[str, float] = {"gfs": 0.5, "ecmwf": 0.4}
 WIND_UV: dict[str, tuple[float, float]] = {"gfs": (3.0, 4.0), "ecmwf": (0.0, 5.0)}
 
 LAYER_VARS = {
@@ -110,10 +131,12 @@ def build_artifacts(
     registry: ParameterRegistry,
     processing_version: str,
     add_missing_corner: bool,
+    horizon_hours: int = 48,
 ) -> dict[str, Any]:
-    native_steps = NATIVE_STEPS[model_id]
-    frames = FRAME_STEPS
+    native_steps = synthetic_native_steps(model_id, horizon_hours)
+    frames = synthetic_frame_steps(native_steps)
     cadence = CADENCE[model_id]
+    intervals = step_intervals_hours(native_steps, base_cadence_hours=cadence)
     n = len(native_steps)
     nf = len(frames)
     u_val, v_val = WIND_UV[model_id]
@@ -137,7 +160,7 @@ def build_artifacts(
     for i, lead in enumerate(native_steps):
         if lead == 0:
             continue  # Step 0 has no accumulation interval (missing, not zero).
-        p_int[i] = PRECIP_PER_INTERVAL[model_id]
+        p_int[i] = PRECIP_PER_HOUR[model_id] * intervals[i]
 
     step_index = {step: i for i, step in enumerate(native_steps)}
     temp_f = np.stack([temp[step_index[s]] for s in frames])
@@ -147,17 +170,25 @@ def build_artifacts(
 
     p3_f = np.full((nf, NY, NX), np.nan, dtype=np.float64)
     for fi, lead in enumerate(frames):
-        if lead == 0:
+        if lead <= 0:
             continue
-        if cadence == 3:
-            p3_f[fi] = p_int[step_index[lead]]
-        else:
-            parts = [
-                p_int[step_index[lead - 2]],
-                p_int[step_index[lead - 1]],
-                p_int[step_index[lead]],
-            ]
-            p3_f[fi] = np.sum(np.stack(parts), axis=0)
+        window_start = lead - 3
+        indices = [
+            step_index[step]
+            for step in native_steps
+            if window_start < step <= lead
+        ]
+        if not indices:
+            continue
+        first_index = indices[0]
+        if first_index == 0:
+            continue
+        if (
+            native_steps[first_index - 1] != window_start
+            or native_steps[indices[-1]] != lead
+        ):
+            continue  # e.g. ECMWF 6-hourly late frame: no exact 3 h total.
+        p3_f[fi] = np.sum(np.stack([p_int[index] for index in indices]), axis=0)
 
     ds = xr.Dataset(
         data_vars={
@@ -220,8 +251,16 @@ def build_artifacts(
         },
         "grid": copy.deepcopy(GRID),
         "native_step_hours": native_steps,
+        "native_cadence_segments": cadence_segments(native_steps),
         "frame_step_hours": 3,
+        "frame_step_note": (
+            "Synthetic fixture frames follow the native 3-hourly-grid schedule; "
+            "ECMWF 6-hourly late steps have no exact 3 h precipitation total."
+            if model_id == "ecmwf" and horizon_hours > 144
+            else "Synthetic fixture frames follow the native 3-hourly-grid schedule."
+        ),
         "frame_lead_hours": frames,
+        "frame_cadence_segments": cadence_segments(frames),
         "native_interval_hours": cadence,
         "variable_lead_hours": {
             "temperature_2m": native_steps,
@@ -245,10 +284,14 @@ def build_artifacts(
         "precipitation": {
             "canonical_point_variable": "precipitation_interval_mm",
             "point_interval_hours": cadence,
+            "cadence_segments": cadence_segments(native_steps),
             "map_layer_variable": "precipitation_3h",
             "map_interval_hours": 3,
             "step_zero_available": False,
-            "note": "Synthetic fixture: precipitation is accumulation over the native interval.",
+            "note": (
+                "Synthetic fixture: precipitation is accumulation over each native step "
+                "interval; 3-hour totals are only present where native intervals tile 3 hours."
+            ),
         },
         "units": {
             "temperature_2m": "°C",
@@ -366,6 +409,7 @@ def publish_run(
     init_time: datetime,
     status: str = RUN_PUBLISHED,
     add_missing_corner: bool = False,
+    horizon_hours: int = 48,
 ) -> dict[str, Any]:
     artifacts = build_artifacts(
         model_id=model_id,
@@ -374,6 +418,7 @@ def publish_run(
         registry=registry,
         processing_version=settings.processing_version,
         add_missing_corner=add_missing_corner,
+        horizon_hours=horizon_hours,
     )
     prefix = f"processed/{model_id}/{run_id}"
     nc_key = f"{prefix}/forecast.nc"
@@ -399,14 +444,17 @@ def publish_run(
             updated_at=published_at,
             published_at=published_at,
             last_successful_update=published_at,
-            lead_hours=48,
+            lead_hours=max(artifacts["native_steps"]),
             native_steps=artifacts["native_steps"],
             map_steps=artifacts["frame_steps"],
             run_metadata={
                 "grid": copy.deepcopy(GRID),
                 "native_step_hours": artifacts["native_steps"],
+                "native_cadence_segments": cadence_segments(artifacts["native_steps"]),
                 "map_step_hours": artifacts["frame_steps"],
+                "frame_cadence_segments": cadence_segments(artifacts["frame_steps"]),
                 "frame_step_hours": 3,
+                "frame_step_note": artifacts["metadata"].get("frame_step_note"),
                 "products": {
                     "gridded_dataset": nc_key,
                     "metadata": meta_key,
@@ -482,7 +530,7 @@ class SyntheticEnv:
     client: TestClient
 
 
-def build_env(tmp_path) -> SyntheticEnv:  # noqa: ANN001 - pytest tmp_path
+def build_env(tmp_path, *, horizon_hours: int = 48) -> SyntheticEnv:  # noqa: ANN001 - pytest tmp_path
     from nwi_api.main import create_app
 
     settings = Settings(
@@ -507,6 +555,7 @@ def build_env(tmp_path) -> SyntheticEnv:  # noqa: ANN001 - pytest tmp_path
         init_time=GFS_INIT,
         status=RUN_PUBLISHED,
         add_missing_corner=True,
+        horizon_hours=horizon_hours,
     )
     publish_run(
         db=db,
@@ -517,6 +566,7 @@ def build_env(tmp_path) -> SyntheticEnv:  # noqa: ANN001 - pytest tmp_path
         run_id=ECMWF_RUN_ID,
         init_time=ECMWF_INIT,
         status=RUN_PUBLISHED,
+        horizon_hours=horizon_hours,
     )
     publish_run(
         db=db,
@@ -527,6 +577,7 @@ def build_env(tmp_path) -> SyntheticEnv:  # noqa: ANN001 - pytest tmp_path
         run_id=SUPERSEDED_RUN_ID,
         init_time=SUPERSEDED_INIT,
         status=RUN_SUPERSEDED,
+        horizon_hours=horizon_hours,
     )
     add_failed_run(db, settings)
 

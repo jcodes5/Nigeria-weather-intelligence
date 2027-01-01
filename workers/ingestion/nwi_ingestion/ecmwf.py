@@ -24,9 +24,47 @@ from .http import HttpClient
 
 ECMWF_PARAMS = ["2t", "2d", "10u", "10v", "tp"]
 ECMWF_STEP_HOURS = 3
+ECMWF_THREE_HOURLY_LIMIT_HOURS = 144
+ECMWF_EXTENDED_STEP_HOURS = 6
+ECMWF_MAX_LEAD_HOURS = 360
 ECMWF_REQUIRED_PARAMS_BY_STEP = {
     "instant": {"2t", "2d", "10u", "10v"},
 }
+
+
+def ecmwf_planned_steps(lead_hours: int) -> list[int]:
+    """Return native ECMWF IFS Open Data 0.25 steps for the requested horizon.
+
+    Open Data files are 3-hourly through 144 h, then 6-hourly (150, 156, ...).
+    The 06/18 UTC cycles end at 144 h; 00/12 UTC cycles extend further, so a
+    168 h horizon is only discoverable on 00/12 UTC cycles.
+    """
+    lead = int(lead_hours)
+    if lead < 0:
+        raise ValueError("lead_hours must be non-negative")
+    if lead > ECMWF_MAX_LEAD_HOURS:
+        raise ValueError(
+            f"ECMWF IFS Open Data steps are supported only through {ECMWF_MAX_LEAD_HOURS} h"
+        )
+    if lead <= ECMWF_THREE_HOURLY_LIMIT_HOURS:
+        if lead % ECMWF_STEP_HOURS != 0:
+            raise ValueError(
+                "ECMWF horizons through 144 h must end on a 3-hourly step (multiple of 3 h); "
+                f"got {lead} h"
+            )
+        return list(range(0, lead + 1, ECMWF_STEP_HOURS))
+    if lead % ECMWF_EXTENDED_STEP_HOURS != 0:
+        raise ValueError(
+            "ECMWF horizons above 144 h must end on a 6-hourly step (multiple of 6 h); "
+            f"got {lead} h"
+        )
+    return list(range(0, ECMWF_THREE_HOURLY_LIMIT_HOURS + 1, ECMWF_STEP_HOURS)) + list(
+        range(
+            ECMWF_THREE_HOURLY_LIMIT_HOURS + ECMWF_EXTENDED_STEP_HOURS,
+            lead + 1,
+            ECMWF_EXTENDED_STEP_HOURS,
+        )
+    )
 
 
 class EcmwfProvider:
@@ -37,7 +75,7 @@ class EcmwfProvider:
         self.http = http
 
     def planned_steps(self, lead_hours: int) -> list[int]:
-        return list(range(0, lead_hours + 1, ECMWF_STEP_HOURS))
+        return ecmwf_planned_steps(lead_hours)
 
     def _oper_dir(self, init_time: datetime) -> str:
         return (
@@ -72,7 +110,8 @@ class EcmwfProvider:
             if all(self._index_available(candidate, s) for s in self.planned_steps(lead_hours)):
                 return candidate
         raise ForecastProviderError(
-            f"No complete ECMWF IFS Open Data cycle found with 3-hourly steps through {lead_hours} h"
+            f"No complete ECMWF IFS Open Data cycle found with native steps through {lead_hours} h "
+            "(06/18 UTC cycles end at 144 h; 00/12 UTC cycles extend beyond it)"
         )
 
     def _fetch_index(self, index_url: str) -> list[dict]:

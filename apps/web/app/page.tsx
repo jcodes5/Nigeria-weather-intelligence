@@ -11,6 +11,12 @@ import { useApp } from "@/components/Providers";
 import { FreshnessBadge } from "@/components/StatusBadge";
 import { WeatherMap } from "@/components/WeatherMap";
 import { useApi } from "@/lib/api";
+import {
+  cadenceDescription,
+  cadenceShortLabel,
+  horizonAdjective,
+  horizonLabel,
+} from "@/lib/cadence";
 import { buildNationalChartOption } from "@/lib/chartOptions";
 import { formatNumber, formatWat, formatWatTime, windKmh } from "@/lib/format";
 import type { FramesResponse, MapFieldResponse, OverviewResponse } from "@/lib/types";
@@ -42,6 +48,17 @@ export default function OverviewPage() {
   );
   const modelLabel = MODELS.find((m) => m.id === model)?.label ?? model.toUpperCase();
   const freshness = overview.data?.provenance.freshness;
+  const lastLead =
+    overview.data?.provenance.lead_hours ??
+    national[national.length - 1]?.lead_hours ??
+    null;
+  const horizon = horizonLabel(lastLead);
+  const horizonBadge = horizonAdjective(lastLead);
+  const frameCadenceSegments =
+    frames.data?.frame_cadence_segments ?? overview.data?.frame_cadence_segments ?? null;
+  const frameCadenceFallback = frames.data?.frame_step_hours ?? 3;
+  const frameCadenceShort = cadenceShortLabel(frameCadenceSegments, frameCadenceFallback);
+  const frameCadenceText = cadenceDescription(frameCadenceSegments, frameCadenceFallback);
 
   return (
     <div className="container page">
@@ -72,7 +89,7 @@ export default function OverviewPage() {
                   {modelLabel} · initialised {formatWat(overview.data.provenance.init_time)}
                 </span>
                 <span>·</span>
-                <span>48-hour horizon</span>
+                <span>{horizonBadge} horizon</span>
               </>
             ) : (
               <span>Loading latest published run…</span>
@@ -155,10 +172,11 @@ export default function OverviewPage() {
 
       <div className="section-head">
         <div>
-          <h2 className="section-title">National outlook — next 48 hours</h2>
+          <h2 className="section-title">National outlook — next {horizon}</h2>
           <p className="section-sub">
-            Land-area mean conditions from the latest published run of each model. Map frames are
-            3-hourly; local times are West Africa Time (WAT, UTC+1).
+            Land-area mean conditions from the latest published run of each model. Map frames
+            follow each model&apos;s native schedule ({frameCadenceText}); local times are West
+            Africa Time (WAT, UTC+1).
           </p>
         </div>
         <div className="segmented" role="group" aria-label="Forecast model">
@@ -226,18 +244,20 @@ export default function OverviewPage() {
                     </div>
                     <span className="pill">
                       {overview.data.provenance.model_name ?? modelLabel} ·{" "}
-                      {frames.data?.frame_step_hours ?? 3}-hourly
+                      {frameCadenceShort}
                     </span>
                   </div>
                   <Chart
                     option={nationalOption}
                     height={300}
-                    ariaLabel={`Chart of national mean 2 m temperature and maximum 3-hour rainfall over the next 48 hours for ${modelLabel}. Values in the accessible table below.`}
+                    ariaLabel={`Chart of national mean 2 m temperature and maximum 3-hour rainfall over the next ${horizon} for ${modelLabel}. Values in the accessible table below.`}
                   />
                   <details className="data-details">
                     <summary>National series table (accessible alternative)</summary>
                     <p className="data-details__note">
-                      3-hourly map frames. Wind speed converted from the model unit (m/s) to km/h.
+                      Native map frames ({frameCadenceText}). Wind speed converted from the model
+                      unit (m/s) to km/h. 3-hour rainfall is unavailable at ECMWF 6-hourly late
+                      frames and at lead 0 h; those values remain missing.
                     </p>
                     <div
                       className="table-wrap"

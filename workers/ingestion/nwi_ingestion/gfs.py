@@ -2,8 +2,9 @@
 
 Only a geographic subset around Nigeria and the variables NWI needs are
 requested, keeping each forecast step to roughly 20-30 kB and avoiding large
-global file downloads. GFS hourly steps are available to 120 h; the first
-milestone ingests 0-48 h hourly.
+global file downloads. GFS 0.25 pgrb2 steps are hourly through 120 h, then
+3-hourly through 384 h. The default 7-day (168 h) horizon therefore uses
+hourly steps 0-120 h followed by 3-hourly steps 123-168 h.
 """
 
 from __future__ import annotations
@@ -20,6 +21,30 @@ from .http import HttpClient
 
 GFS_VARIABLES = ["TMP", "RH", "UGRD", "VGRD", "APCP"]
 GFS_LEVELS = ["lev_2_m_above_ground", "lev_10_m_above_ground", "lev_surface"]
+GFS_HOURLY_LIMIT_HOURS = 120
+GFS_EXTENDED_STEP_HOURS = 3
+GFS_MAX_LEAD_HOURS = 384
+
+
+def gfs_planned_steps(lead_hours: int) -> list[int]:
+    """Return native GFS 0.25 pgrb2 steps for the requested horizon."""
+    lead = int(lead_hours)
+    if lead < 0:
+        raise ValueError("lead_hours must be non-negative")
+    if lead > GFS_MAX_LEAD_HOURS:
+        raise ValueError(
+            f"GFS 0.25 pgrb2 steps are available only through {GFS_MAX_LEAD_HOURS} h"
+        )
+    if lead <= GFS_HOURLY_LIMIT_HOURS:
+        return list(range(0, lead + 1, 1))
+    if lead % GFS_EXTENDED_STEP_HOURS != 0:
+        raise ValueError(
+            "GFS horizons above 120 h must end on a 3-hourly step (multiple of 3 h); "
+            f"got {lead} h"
+        )
+    return list(range(0, GFS_HOURLY_LIMIT_HOURS + 1, 1)) + list(
+        range(GFS_HOURLY_LIMIT_HOURS + GFS_EXTENDED_STEP_HOURS, lead + 1, GFS_EXTENDED_STEP_HOURS)
+    )
 
 
 class GfsProvider:
@@ -30,7 +55,7 @@ class GfsProvider:
         self.http = http
 
     def planned_steps(self, lead_hours: int) -> list[int]:
-        return list(range(0, lead_hours + 1, 1))
+        return gfs_planned_steps(lead_hours)
 
     def _cycle_dir(self, init_time: datetime) -> str:
         return f"{self.settings.gfs_base_url.rstrip('/')}/gfs.{init_time:%Y%m%d}/{init_time:%H}"
@@ -44,7 +69,10 @@ class GfsProvider:
         files = set(re.findall(r"gfs\.t\d{2}z\.pgrb2\.0p25\.f\d{3}", response.text))
         cc = init_time.strftime("%H")
         last_step = lead_hours
-        required = {f"gfs.t{cc}z.pgrb2.0p25.f{step:03d}" for step in (0, 1, 3, last_step)}
+        sample_steps = {0, 1, 3, last_step}
+        if lead_hours > GFS_HOURLY_LIMIT_HOURS:
+            sample_steps.update({GFS_HOURLY_LIMIT_HOURS, GFS_HOURLY_LIMIT_HOURS + 3})
+        required = {f"gfs.t{cc}z.pgrb2.0p25.f{step:03d}" for step in sample_steps}
         return required.issubset(files)
 
     def discover_latest_cycle(self, lead_hours: int, *, now: datetime | None = None) -> datetime:
@@ -57,7 +85,7 @@ class GfsProvider:
             if self._cycle_available(candidate, lead_hours):
                 return candidate
         raise ForecastProviderError(
-            f"No complete GFS cycle found with hourly steps through f{lead_hours:03d} in the last 72 hours"
+            f"No complete GFS cycle found with native steps through f{lead_hours:03d} in the last 72 hours"
         )
 
     def _filter_params(self, init_time: datetime, step_hours: int) -> dict[str, str]:

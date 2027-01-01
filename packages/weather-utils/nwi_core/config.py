@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     azure_storage_container: str = "nwi-data"
     azure_storage_prefix: str = ""
 
-    # Ingestion
-    ingest_lead_hours: int = 48
+    # Ingestion (default 7-day horizon where provider steps permit)
+    ingest_lead_hours: int = 168
     bbox_west: float = 2.0
     bbox_south: float = 3.5
     bbox_east: float = 16.0
@@ -62,6 +62,15 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 60
     fresh_after_hours: float = 8.0
     delayed_after_hours: float = 16.0
+
+    # In-process fixed-window rate limit for /api/v1 (health/docs exempt).
+    # Disabled for plain local development; enable in production/Azure via
+    # NWI_RATE_LIMIT_ENABLED=true. Trust X-Forwarded-For only behind a trusted
+    # edge proxy (the rightmost entry is used).
+    rate_limit_enabled: bool = False
+    rate_limit_requests: int = Field(default=300, ge=1)
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_trust_forwarded_for: bool = False
 
     # Scheduler, retries and retention.
     pipeline_loop_interval_minutes: int = 30

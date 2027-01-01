@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
         factory=False,
         log_config=None,
         access_log=False,
+        # Keep upstream connections open longer than the Next.js proxy's reuse
+        # window so idle keep-alive sockets are not reset between API calls.
+        timeout_keep_alive=65,
     )
     return 0
 

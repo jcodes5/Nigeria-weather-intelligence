@@ -4,7 +4,7 @@
 
 import type { EChartsOption } from "echarts";
 
-import { formatWat, formatWatTime, windKmh } from "./format";
+import { formatWat, formatWatTime, pad2, watIsoDate, watParts, windKmh } from "./format";
 import type { HourlyEntry, NationalPoint } from "./types";
 
 export type HourlyChartMode = "temperature" | "humidity" | "wind" | "precipitation";
@@ -42,8 +42,21 @@ function valueAxis(name: string, extra: Record<string, unknown> = {}): Record<st
   };
 }
 
+function chartTimeLabels(items: { valid_time: string }[]): string[] {
+  const multiDay = new Set(items.map((item) => watIsoDate(item.valid_time))).size > 1;
+  if (!multiDay) {
+    return items.map((item) => formatWatTime(item.valid_time));
+  }
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return items.map((item) => {
+    const p = watParts(item.valid_time);
+    if (!p) return "—";
+    return `${p.day} ${months[p.month]} ${pad2(p.hour)}:${pad2(p.minute)}`;
+  });
+}
+
 export function hourlyLabels(series: HourlyEntry[]): string[] {
-  return series.map((entry) => formatWatTime(entry.valid_time));
+  return chartTimeLabels(series);
 }
 
 export function hourlyChartSeries(
@@ -81,13 +94,17 @@ export function hourlyChartSeries(
 export function buildHourlyChartOption(
   mode: HourlyChartMode,
   series: HourlyEntry[],
-  opts: { cadenceHours: number },
+  opts: { cadenceHours: number; mixedCadence?: boolean },
 ): EChartsOption {
   const labels = hourlyLabels(series);
   const { name, unit, data } = hourlyChartSeries(mode, series);
   const cadence = Math.max(1, opts.cadenceHours);
   const unitLabel =
-    mode === "precipitation" ? `mm / ${cadence} h` : unit;
+    mode === "precipitation"
+      ? opts.mixedCadence
+        ? "mm / native interval"
+        : `mm / ${cadence} h`
+      : unit;
 
   const base: EChartsOption = {
     backgroundColor: "transparent",
@@ -102,7 +119,9 @@ export function buildHourlyChartOption(
       valueFormatter: (value) =>
         value === null || value === undefined || Number.isNaN(Number(value))
           ? "No data"
-          : `${Number(value).toFixed(mode === "wind" ? 1 : mode === "humidity" ? 0 : 1)} ${unitLabel}`,
+          : mode === "precipitation" && opts.mixedCadence
+            ? `${Number(value).toFixed(1)} mm (native interval)`
+            : `${Number(value).toFixed(mode === "wind" ? 1 : mode === "humidity" ? 0 : 1)} ${unitLabel}`,
     },
     xAxis: categoryAxis(labels),
     yAxis: valueAxis(unitLabel, {
@@ -168,7 +187,7 @@ export function nationalChartRows(national: NationalPoint[]): {
   precipitationMax: (number | null)[];
 } {
   return {
-    labels: national.map((point) => formatWatTime(point.valid_time)),
+    labels: chartTimeLabels(national),
     temperatureMean: national.map((point) => point.temperature_mean ?? null),
     precipitationMax: national.map((point) => point.precipitation_3h_max ?? null),
   };

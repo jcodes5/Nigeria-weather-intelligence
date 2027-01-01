@@ -63,7 +63,7 @@ test.describe("overview and navigation", () => {
     await expect(page).toHaveURL(/\/forecast$/);
     await expect(page.getByRole("heading", { level: 1, name: /Kano/ })).toBeVisible();
     await expect(page.getByText("Step 0 · forecast, not observation")).toBeVisible();
-    await expect(page.getByText("Hourly forecast — next 48 hours")).toBeVisible();
+    await expect(page.getByText("Native-step forecast — next 7 days")).toBeVisible();
     expect(errors.filter((e) => !/favicon/.test(e))).toEqual([]);
   });
 
@@ -75,6 +75,24 @@ test.describe("overview and navigation", () => {
     await page.keyboard.press("Enter");
     await expect(page.locator("#main-content")).toBeFocused();
   });
+
+  test("security headers are present on pages and proxied API responses", async ({ page }) => {
+    const response = await page.goto("/");
+    expect(response).not.toBeNull();
+    const headers = response!.headers();
+    expect(headers["x-content-type-options"]).toBe("nosniff");
+    expect(headers["x-frame-options"]).toBe("DENY");
+    expect(headers["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+    expect(headers["strict-transport-security"]).toBe("max-age=31536000");
+    expect(headers["permissions-policy"]).toContain("geolocation=()");
+
+    const api = await page.request.get("/api/v1/health");
+    expect(api.status()).toBe(200);
+    const apiHeaders = api.headers();
+    expect(apiHeaders["strict-transport-security"]).toBe("max-age=31536000");
+    expect(apiHeaders["x-content-type-options"]).toBe("nosniff");
+    expect(apiHeaders["x-frame-options"]).toBe("DENY");
+  });
 });
 
 test.describe("forecast", () => {
@@ -83,22 +101,22 @@ test.describe("forecast", () => {
     await page.goto("/forecast");
     await waitForPageReady(page, /Lagos/);
 
-    await expect(page.getByText("1-hour native steps")).toBeVisible();
+    await expect(page.getByText("1-hour to 120 h, then 3-hour native steps").first()).toBeVisible();
     await expect(page.getByText("Daily forecast — WAT calendar days")).toBeVisible();
-    await expect(page.locator("article.day-card")).toHaveCount(3);
+    await expect(page.locator("article.day-card")).toHaveCount(8);
     // Exact-only daily rainfall: ECMWF cannot derive daily totals; GFS day 1 is partial.
     await expect(page.locator("article.day-card").first()).toContainText("Partial");
 
     await page.getByRole("button", { name: "ECMWF IFS" }).click();
     await expect(page.getByRole("button", { name: "ECMWF IFS" })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByText("3-hour native steps")).toBeVisible();
+    await expect(page.getByText("3-hour to 144 h, then 6-hour native steps").first()).toBeVisible();
     await expect(page.getByText(/Derived from 2 m dewpoint and temperature/)).toBeVisible();
 
-    // Open accessible native-step table: ECMWF synthetic fixture has 17 steps.
+    // Open accessible native-step table: 7-day ECMWF synthetic fixture has 53 steps.
     await page.getByText("Full native-step table (accessible alternative)").click();
     const rows = page.locator(".data-details table.data-table tbody tr");
-    await expect(rows).toHaveCount(17);
-    await expect(page.locator(".data-details table.data-table caption")).toContainText("3-hourly steps");
+    await expect(rows).toHaveCount(53);
+    await expect(page.locator(".data-details table.data-table caption")).toContainText("3-hour to 144 h, then 6-hour native steps");
 
     // Chart variable tab switches and reports selection state.
     const rainTab = page.getByRole("tab", { name: "Rainfall" });
@@ -119,10 +137,10 @@ test.describe("maps", () => {
     await expect(page.getByRole("region", { name: /Temperature \(2 m\) map for Nigeria from NOAA GFS/ })).toBeVisible();
     await expect(page.locator(".maplibregl-canvas")).toBeVisible();
     await expect(page.getByLabel(/Legend for Temperature \(2 m\)/)).toBeVisible();
-    await expect(page.getByText(/Frame 1 of 17/)).toBeVisible();
+    await expect(page.getByText(/Frame 1 of 57/)).toBeVisible();
 
     await page.getByRole("button", { name: "Next frame" }).click();
-    await expect(page.getByText(/Frame 2 of 17/)).toBeVisible();
+    await expect(page.getByText(/Frame 2 of 57/)).toBeVisible();
     await expect(page.getByText(/Lead 3 h/).first()).toBeVisible();
 
     // Switch to the wind layer (adds wind arrows checkbox).

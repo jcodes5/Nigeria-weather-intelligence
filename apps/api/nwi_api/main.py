@@ -18,6 +18,7 @@ request_logger = logging.getLogger("nwi.api.request")
 
 from . import __version__
 from .errors import install_error_handlers
+from .rate_limit import install_rate_limit
 from .routers import locations, maps, system, weather
 from .service import ForecastService
 
@@ -61,6 +62,10 @@ def create_app(
     app.state.service = service
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    # Ordering (last added = outermost for Starlette): request logging ->
+    # CORS -> rate limit -> GZip -> routes, so 429 responses still receive CORS,
+    # request-ID and security headers and are logged.
+    install_rate_limit(app, settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -94,6 +99,11 @@ def create_app(
         response.headers["X-Request-ID"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=()"
+        )
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         return response
 
     for router in (system.router, locations.router, weather.router, maps.router):

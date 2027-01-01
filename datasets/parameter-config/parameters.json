@@ -16,7 +16,7 @@
       "terms_url": "https://www.nco.ncep.noaa.gov/pmb/products/gfs/",
       "access_url": "https://nomads.ncep.noaa.gov/",
       "source_variables": "2 m temperature, 2 m relative humidity, 10 m wind components, surface total precipitation (APCP)",
-      "notes": "Subset to the Nigeria window via the NOMADS GRIB filter service. Hourly steps to 48 h are ingested in the first milestone."
+      "notes": "Subset to the Nigeria window via the NOMADS GRIB filter service. GFS 0.25 pgrb2 native steps are hourly through 120 h, then 3-hourly through 384 h; the default NWI horizon is 168 h (hourly 0-120 h, then 3-hourly 123-168 h)."
     },
     "ecmwf": {
       "id": "ecmwf",
@@ -32,7 +32,7 @@
       "terms_url": "https://apps.ecmwf.int/datasets/licences/general/",
       "access_url": "https://www.ecmwf.int/en/forecasts/datasets/open-data",
       "source_variables": "2 m temperature, 2 m dewpoint temperature, 10 m wind components, total precipitation (tp)",
-      "notes": "Selected surface messages fetched via HTTP range requests from ECMWF Open Data GRIB2 files. 2 m relative humidity is derived from 2 m temperature and dewpoint (Magnus formula); it is not a direct ECMWF output variable."
+      "notes": "Selected surface messages fetched via HTTP range requests from ECMWF Open Data GRIB2 files. Open Data native steps are 3-hourly through 144 h, then 6-hourly (150, 156, ...); the 06/18 UTC cycles end at 144 h while 00/12 UTC cycles extend beyond it, so the default 168 h horizon is drawn from 00/12 UTC cycles. 2 m relative humidity is derived from 2 m temperature and dewpoint (Magnus formula); it is not a direct ECMWF output variable."
     }
   },
   "parameters": {

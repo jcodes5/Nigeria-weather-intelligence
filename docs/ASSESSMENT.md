@@ -2,6 +2,8 @@
 
 Date: 27 December 2026. Scope: assessment of the four NWI source documents, the repository and technology choices, followed by delivery and verification of the first end-to-end vertical slice. Nothing in this report has been deployed to the cloud; all verification is local.
 
+> **Later-phase note:** Platform hardening and QA are recorded in [PHASE2_REPORT.md](PHASE2_REPORT.md); offline Azure Integration deployment readiness (Bicep/OIDC/smoke, not provisioned) in [PHASE3_REPORT.md](PHASE3_REPORT.md); the seven-day horizon with native mixed cadence in [PHASE4_REPORT.md](PHASE4_REPORT.md); and release/security gates (rate limiting, headers/CORS, dependency/image scans CI, least-privilege DB role, local restore drill, release/rollback checklist) in [PHASE5_REPORT.md](PHASE5_REPORT.md) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md). Statements below about "no git commit", "no browser automation", "no load/performance measurements" and the 48 h horizon describe the Milestone 1 point in time and have been superseded locally by later phases; **no cloud deployment or Azure provisioning has occurred**.
+
 ## 1. Confirmation of source documents located and read
 
 All four project documents were located at the repository root and read in full (extracted text) before any implementation:

@@ -202,6 +202,9 @@ def test_point_forecast_gfs_and_ecmwf(client) -> None:  # noqa: ANN001
         "first_valid_time": "2026-12-27T12:00:00Z",
         "last_valid_time": "2026-12-29T12:00:00Z",
         "cadence_hours": 1,
+        "cadence_segments": [
+            {"start_lead_hours": 0, "end_lead_hours": 48, "interval_hours": 1}
+        ],
     }
     prov = gfs["provenance"]
     assert prov["run_id"] == "gfs-20261227T12Z"
@@ -814,8 +817,9 @@ def test_compare_models_common_valid_times_and_lead_offsets(client) -> None:  # 
     assert comparison["grid"]["nx"] == 13 and comparison["grid"]["ny"] == 11
     assert set(comparison["provenance"]) == {"gfs", "ecmwf"}
     assert comparison["provenance"]["gfs"]["run_id"] == "gfs-20261227T12Z"
-    assert "GFS 1-hourly, ECMWF 3-hourly" in comparison["comparison_note"]
-    assert "common 3-hourly frames" in comparison["comparison_note"]
+    assert "Native step cadence differs and can change over the horizon" in comparison["comparison_note"]
+    assert "common native map frames" in comparison["comparison_note"]
+    assert "6-hourly ECMWF frames" in comparison["comparison_note"]
     assert "not observations" in comparison["forecast_disclaimer"]
 
     # Reversed order is accepted and uses the same shared runs.

@@ -281,7 +281,12 @@ class AzureBlobStorage(_StorageHelpers):
             import os
 
             os.close(fd)
-            self._blob(key).download_to_filename(str(tmp_path))
+            downloader = self._blob(key).download_blob()
+            with tmp_path.open("wb") as fh:
+                if hasattr(downloader, "readinto"):
+                    downloader.readinto(fh)
+                else:  # pragma: no cover - older SDK compatibility
+                    fh.write(downloader.readall())
             yield tmp_path
         finally:
             try:

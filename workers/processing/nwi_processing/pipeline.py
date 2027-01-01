@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from nwi_core.cadence import cadence_segments
 from nwi_core.config import Settings, get_settings
 from nwi_core.db import (
     JOB_FAILED,
@@ -52,6 +53,14 @@ class ProcessingError(RuntimeError):
 
 
 def _tp_window_from_manifest(step: dict) -> tuple[float, float] | None:
+    """Choose the shortest provider precipitation window for a GFS step.
+
+    GFS files can contain both a short running-window APCP message (e.g.
+    120-126 h) and a full-run 0-N h message. The shortest window gives the
+    local accumulation that can be differenced against the previous native
+    step; picking it deterministically avoids depending on GRIB message order.
+    """
+    windows: list[tuple[float, float]] = []
     for msg in step.get("messages", []):
         if msg.get("short_name") == "tp":
             start = msg.get("start_step")
@@ -60,8 +69,43 @@ def _tp_window_from_manifest(step: dict) -> tuple[float, float] | None:
                 raise ProcessingError(
                     f"Step {step['step_hours']} h tp message lacks startStep/endStep in manifest"
                 )
-            return (float(start), float(end))
-    return None
+            windows.append((float(start), float(end)))
+    if not windows:
+        return None
+    return min(windows, key=lambda window: (window[1] - window[0], window[0], window[1]))
+
+
+def _three_hour_accumulation(
+    lead: int,
+    native_steps: list[int],
+    step_to_index: dict[int, int],
+    precipitation_interval: np.ndarray,
+) -> np.ndarray | None:
+    """Return the exact 3 h accumulation ending at ``lead`` when derivable.
+
+    The native accumulation intervals ending in ``(lead - 3, lead]`` must
+    exactly tile that 3-hour window. ECMWF 6-hourly native steps after 144 h
+    (e.g. 150 h, interval 144-150 h) cannot be split into a 3 h total, so
+    ``None`` is returned and the map layer stays missing rather than being
+    approximated. Missing point values propagate as NaN.
+    """
+    if lead <= 0:
+        return None
+    window_start = lead - 3
+    indices = [
+        step_to_index[step]
+        for step in native_steps
+        if window_start < step <= lead
+    ]
+    if not indices:
+        return None
+    first_index = indices[0]
+    if first_index == 0:
+        return None
+    if native_steps[first_index - 1] != window_start or native_steps[indices[-1]] != lead:
+        return None
+    parts = [precipitation_interval[index] for index in indices]
+    return np.sum(np.stack(parts, axis=0), axis=0)
 
 
 def _round_array(arr: np.ndarray, digits: int) -> np.ndarray:
@@ -91,6 +135,8 @@ def build_dataset(
 
     native_steps = [d.step_hours for d in decoded]
     cadence = NATIVE_INTERVAL_HOURS[model_id]
+    native_segments = cadence_segments(native_steps)
+    frame_segments = cadence_segments(frame_lead_hours)
     ny, nx = len(ref_lats), len(ref_lons)
     n_native = len(decoded)
 
@@ -113,10 +159,14 @@ def build_dataset(
         u10[i] = d.u10
         v10[i] = d.v10
 
-        if d.tp_mm is not None:
+        if i > 0 and d.tp_mm is not None:
+            # Each native interval uses the actual lead difference to the
+            # previous native step (1 h then 3 h for GFS; 3 h then 6 h for
+            # ECMWF), never a single cadence for the whole horizon.
+            interval_hours = float(native_steps[i] - native_steps[i - 1])
             cur_start = d.tp_window_start if d.tp_window_start is not None else 0.0
             cur_end = d.tp_window_end if d.tp_window_end is not None else float(d.step_hours)
-            prev = decoded[i - 1] if i > 0 and decoded[i - 1].tp_mm is not None else None
+            prev = decoded[i - 1] if decoded[i - 1].tp_mm is not None else None
             precipitation_interval[i] = interval_precipitation(
                 d.tp_mm,
                 current_window_start_step=cur_start,
@@ -124,7 +174,7 @@ def build_dataset(
                 previous=prev.tp_mm if prev is not None else None,
                 previous_window_start_step=prev.tp_window_start if prev is not None else None,
                 previous_step=prev.tp_window_end if prev is not None else None,
-                cadence_hours=float(cadence),
+                cadence_hours=interval_hours,
             )
 
     wind_speed = wind_speed_from_components(u10, v10)
@@ -148,15 +198,14 @@ def build_dataset(
         ws_frames[fi] = wind_speed[idx]
         wd_frames[fi] = wind_direction[idx]
 
-        if cadence == FRAME_INTERVAL_HOURS:
-            p3_frames[fi] = precipitation_interval[idx]
-        elif cadence == 1:
-            required = [lead - 2, lead - 1, lead]
-            if all(s in step_to_index and s >= 1 for s in required):
-                parts = [precipitation_interval[step_to_index[s]] for s in required]
-                p3_frames[fi] = np.sum(np.stack(parts, axis=0), axis=0)
-        else:  # pragma: no cover - config guard
-            raise ProcessingError(f"Unsupported native cadence: {cadence} h")
+        p3 = _three_hour_accumulation(
+            lead,
+            native_steps,
+            step_to_index,
+            precipitation_interval,
+        )
+        if p3 is not None:
+            p3_frames[fi] = p3
 
     missing_counts = {
         "temperature_2m": int(np.isnan(temp_frames).sum()),
@@ -208,7 +257,9 @@ def build_dataset(
                 ensure_ascii=False,
             ),
             "native_interval_hours": str(cadence),
+            "native_cadence_segments": json.dumps(native_segments),
             "map_interval_hours": str(FRAME_INTERVAL_HOURS),
+            "frame_cadence_segments": json.dumps(frame_segments),
             "forecast_disclaimer": FORECAST_DISCLAIMER,
         },
     )
@@ -302,6 +353,8 @@ def process_run(
         steps_manifest = sorted(manifest["steps"], key=lambda s: s["step_hours"])
         native_steps = [int(s["step_hours"]) for s in steps_manifest]
         frame_leads = [int(s) for s in manifest["map_step_hours"]]
+        native_segments = cadence_segments(native_steps)
+        frame_segments = cadence_segments(frame_leads)
 
         decoded: list[DecodedStep] = []
         for entry in steps_manifest:
@@ -396,8 +449,20 @@ def process_run(
             },
             "native_step_hours": native_steps,
             "frame_step_hours": FRAME_INTERVAL_HOURS,
+            "frame_step_note": (
+                "Map frames are the native steps on the 3-hourly grid. "
+                + (
+                    "ECMWF steps after 144 h are 6-hourly and remain frames, but "
+                    "precipitation_3h is unavailable there because a 6-hour accumulation "
+                    "cannot be split into an exact 3-hour total."
+                    if model_id == "ecmwf"
+                    else "GFS frames are 3-hourly map frames through the requested horizon."
+                )
+            ),
             "frame_lead_hours": frame_leads,
+            "frame_cadence_segments": frame_segments,
             "native_interval_hours": NATIVE_INTERVAL_HOURS[model_id],
+            "native_cadence_segments": native_segments,
             "variable_lead_hours": {
                 "temperature_2m": native_steps,
                 "relative_humidity_2m": native_steps,
@@ -413,15 +478,25 @@ def process_run(
             "precipitation": {
                 "canonical_point_variable": "precipitation_interval_mm",
                 "point_interval_hours": NATIVE_INTERVAL_HOURS[model_id],
+                "point_interval_hours_note": (
+                    "Base/finest native cadence. Each hourly entry carries its own "
+                    "interval_hours; cadence changes over the horizon (GFS at 120 h, "
+                    "ECMWF at 144 h)."
+                ),
+                "cadence_segments": native_segments,
                 "map_layer_variable": "precipitation_3h",
                 "map_interval_hours": FRAME_INTERVAL_HOURS,
                 "step_zero_available": False,
                 "note": (
-                    "ECMWF tp accumulates from forecast step 0; 3-hour totals are derived by "
-                    "subtracting consecutive cumulative values. GFS APCP is accumulated over "
-                    "provider windows; hourly totals are derived by subtracting consecutive "
-                    "running accumulations where needed, then summed into 3-hour totals. "
-                    "Precipitation is accumulation, not rate or probability."
+                    "ECMWF tp accumulates from forecast step 0; interval totals are derived by "
+                    "subtracting consecutive cumulative values over the native step interval "
+                    "(3 h through 144 h, then 6 h). GFS APCP is accumulated over provider "
+                    "windows; interval totals are derived by subtracting consecutive running "
+                    "accumulations where needed over the native step interval (1 h through "
+                    "120 h, then 3 h). 3-hour map totals are shown only where native intervals "
+                    "tile a 3-hour window exactly; ECMWF 6-hourly steps after 144 h have no "
+                    "3-hour total and are left missing, never approximated. Precipitation is "
+                    "accumulation, not rate or probability."
                 ),
             },
             "units": {

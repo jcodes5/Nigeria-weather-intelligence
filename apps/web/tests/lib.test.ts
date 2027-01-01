@@ -11,6 +11,13 @@ import {
   linearGradientCss,
 } from "@/lib/colormap";
 import {
+  cadenceDescription,
+  cadenceSegmentsLabel,
+  cadenceShortLabel,
+  horizonAdjective,
+  horizonLabel,
+} from "@/lib/cadence";
+import {
   buildHourlyChartOption,
   buildNationalChartOption,
   hourlyChartSeries,
@@ -285,6 +292,20 @@ describe("chart option builders", () => {
     expect(hourlyLabels(series)).toEqual(["13:00 WAT", "16:00 WAT"]);
   });
 
+  it("adds dates to chart labels when a multi-day horizon is plotted", () => {
+    const nextDay: HourlyEntry = {
+      ...series[1],
+      lead_hours: 27,
+      valid_time: "2026-12-28T15:00:00Z",
+      valid_time_wat: "2026-12-28T16:00:00+01:00",
+    };
+    expect(hourlyLabels([series[0], series[1], nextDay])).toEqual([
+      "27 Dec 13:00",
+      "27 Dec 16:00",
+      "28 Dec 16:00",
+    ]);
+  });
+
   it("converts wind to km/h and keeps nulls in every series", () => {
     expect(hourlyChartSeries("temperature", series).data).toEqual([30.2, null]);
     expect(hourlyChartSeries("humidity", series).data).toEqual([55, 60]);
@@ -306,6 +327,17 @@ describe("chart option builders", () => {
     const chartSeries = option.series as { type: string; connectNulls?: boolean }[];
     expect(chartSeries[0].type).toBe("line");
     expect(chartSeries[0].connectNulls).toBe(false);
+  });
+
+  it("uses a variable-interval precipitation label when native cadence changes", () => {
+    const option = buildHourlyChartOption("precipitation", series, {
+      cadenceHours: 1,
+      mixedCadence: true,
+    });
+    const yAxis = option.yAxis as { name?: string };
+    expect(yAxis.name).toBe("mm / native interval");
+    const chartSeries = option.series as { data: (number | null)[] }[];
+    expect(chartSeries[0].data).toEqual([null, 1.25]);
   });
 
   it("builds the national dual-axis chart with precipitation gaps kept as null", () => {
@@ -341,6 +373,38 @@ describe("chart option builders", () => {
     expect(rows.precipitationMax).toEqual([null, 2.4]);
     const option = buildNationalChartOption(points);
     expect((option.series as unknown[]).length).toBe(2);
+  });
+});
+
+describe("cadence and horizon formatting", () => {
+  const gfsSegments = [
+    { start_lead_hours: 0, end_lead_hours: 120, interval_hours: 1 },
+    { start_lead_hours: 120, end_lead_hours: 168, interval_hours: 3 },
+  ];
+  const ecmwfSegments = [
+    { start_lead_hours: 0, end_lead_hours: 144, interval_hours: 3 },
+    { start_lead_hours: 144, end_lead_hours: 168, interval_hours: 6 },
+  ];
+
+  it("describes uniform and mixed native cadence", () => {
+    expect(cadenceSegmentsLabel(undefined, 1)).toBe("1-hour native steps");
+    expect(cadenceSegmentsLabel([{ start_lead_hours: 0, end_lead_hours: 48, interval_hours: 3 }], 3)).toBe(
+      "3-hour native steps",
+    );
+    expect(cadenceSegmentsLabel(gfsSegments, 1)).toBe("1-hour to 120 h, then 3-hour native steps");
+    expect(cadenceSegmentsLabel(ecmwfSegments, 3)).toBe("3-hour to 144 h, then 6-hour native steps");
+    expect(cadenceShortLabel(gfsSegments, 1)).toBe("hourly then 3-hourly");
+    expect(cadenceDescription(ecmwfSegments, 3)).toBe(
+      "every 3 hours through 144 h, then every 6 hours through 168 h",
+    );
+  });
+
+  it("labels 48-hour and 7-day horizons honestly", () => {
+    expect(horizonLabel(48)).toBe("48 hours");
+    expect(horizonAdjective(48)).toBe("48-hour");
+    expect(horizonLabel(168)).toBe("7 days");
+    expect(horizonAdjective(168)).toBe("7-day");
+    expect(horizonLabel(null)).toBe("—");
   });
 });
 

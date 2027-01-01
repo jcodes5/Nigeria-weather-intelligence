@@ -14,6 +14,11 @@ import numpy as np
 import xarray as xr
 from sqlalchemy import text
 
+from nwi_core.cadence import (
+    cadence_segments,
+    expected_steps_for_window,
+    step_intervals_hours,
+)
 from nwi_core.config import Settings
 from nwi_core.db import (
     RUN_EXPIRED,
@@ -478,7 +483,14 @@ class ForecastService:
                 "access_url": model_meta["access_url"],
                 "source_variables": model_meta.get("source_variables"),
                 "native_interval_hours": meta.get("native_interval_hours"),
+                "native_cadence_segments": cadence_segments(
+                    meta.get("native_step_hours") or run.native_steps or []
+                ),
                 "frame_step_hours": meta.get("frame_step_hours"),
+                "frame_cadence_segments": cadence_segments(
+                    meta.get("frame_lead_hours") or run.map_steps or []
+                ),
+                "frame_step_note": meta.get("frame_step_note"),
                 "processing_version": meta.get("processing_version", run.processing_version),
                 "grid": meta.get("grid"),
             }
@@ -767,6 +779,7 @@ class ForecastService:
         frame_index = {lead: i for i, lead in enumerate(frame_leads)}
 
         cadence = int(meta["native_interval_hours"])
+        intervals = step_intervals_hours(leads, base_cadence_hours=cadence)
         entries: list[dict[str, Any]] = []
         for i, lead in enumerate(leads):
             valid = init + timedelta(hours=lead)
@@ -787,7 +800,7 @@ class ForecastService:
                 "lead_hours": lead,
                 "valid_time": iso_utc(valid),
                 "valid_time_wat": iso_wat(valid),
-                "interval_hours": cadence,
+                "interval_hours": intervals[i],
                 "temperature_2m": _rounded(t_val, rounding["temperature_2m"]),
                 "relative_humidity_2m": _rounded(rh_val, rounding["relative_humidity_2m"]),
                 "wind_speed_10m": _rounded(ws_val, rounding["wind_speed_10m"]),
@@ -850,6 +863,12 @@ class ForecastService:
         info.update(
             {
                 "point_interval_hours": meta["native_interval_hours"],
+                "cadence_segments": cadence_segments(meta.get("native_step_hours") or []),
+                "interval_hours_note": (
+                    "Base/finest native cadence is shown as point_interval_hours; each "
+                    "hourly entry reports its own interval_hours because the native step "
+                    "interval changes over the horizon (GFS at 120 h, ECMWF at 144 h)."
+                ),
                 "step_zero_note": PRECIPITATION_STEP_ZERO_REASON,
                 "units": "mm",
             }
@@ -887,6 +906,7 @@ class ForecastService:
                 "wind_direction_10m": first["wind_direction_10m"],
                 "precipitation_interval_mm": first["precipitation_interval_mm"],
                 "precipitation_3h": first.get("precipitation_3h"),
+                "interval_hours": first["interval_hours"],
             },
             "is_observation": False,
             "value_note": (
@@ -910,6 +930,9 @@ class ForecastService:
                 "first_valid_time": series[0]["valid_time"],
                 "last_valid_time": series[-1]["valid_time"],
                 "cadence_hours": int(meta["native_interval_hours"]),
+                "cadence_segments": cadence_segments(
+                    [entry["lead_hours"] for entry in series]
+                ),
             },
             "provenance": provenance,
             "meta": self._point_meta(meta, method),
@@ -934,7 +957,9 @@ class ForecastService:
             method=method,
         )
         cadence = int(meta["native_interval_hours"])
-        hourly_complete = cadence == 1
+        leads = [int(entry["lead_hours"]) for entry in series]
+        segments = cadence_segments(leads)
+        hourly_complete = bool(leads) and leads == list(range(0, leads[-1] + 1))
         missing_steps = [
             e["lead_hours"]
             for e in series
@@ -942,10 +967,32 @@ class ForecastService:
             or e["relative_humidity_2m"] is None
             or e["wind_speed_10m"] is None
         ]
+        if len(segments) <= 1:
+            cadence_note = (
+                "One-hour native steps: every hour from 0 to the horizon is present."
+                if hourly_complete
+                else (
+                    f"This dataset contains {cadence}-hourly native model steps only. Values between "
+                    "the listed valid times are not provided and no hourly values are implied."
+                )
+            )
+        else:
+            parts = []
+            for segment in segments:
+                interval = int(segment["interval_hours"])
+                label = "hourly" if interval == 1 else f"{interval}-hourly"
+                parts.append(
+                    f"{label} from {segment['start_lead_hours']} to {segment['end_lead_hours']} h"
+                )
+            cadence_note = (
+                "Native model steps are " + ", then ".join(parts) + ". Values between the "
+                "listed valid times are not provided and no hourly values are implied."
+            )
         return {
             "location": point,
             "cadence_hours": cadence,
             "cadence_minutes": cadence * 60,
+            "cadence_segments": segments,
             "hourly_complete": hourly_complete,
             "step_count": len(series),
             "series": series,
@@ -953,14 +1000,7 @@ class ForecastService:
             "missing_steps_note": (
                 "Lead hours where at least one instantaneous variable is null (missing model data)."
             ),
-            "cadence_note": (
-                "One-hour native steps: every hour from 0 to the horizon is present."
-                if hourly_complete
-                else (
-                    f"This dataset contains {cadence}-hourly native model steps only. Values between "
-                    "the listed valid times are not provided and no hourly values are implied."
-                )
-            ),
+            "cadence_note": cadence_note,
             "timezone": "UTC timestamps with West Africa Time (WAT, UTC+1) equivalents",
             "units": {
                 "temperature_2m": "°C",
@@ -997,14 +1037,14 @@ class ForecastService:
             method=method,
         )
         cadence = int(meta["native_interval_hours"])
-        days = self.build_daily(series=series, cadence_hours=cadence)
-        return {
-            "location": point,
-            "timezone": "Africa/Lagos (WAT, UTC+1, no daylight saving)",
-            "days": days,
-            "day_count": len(days),
-            "sampling_cadence_hours": cadence,
-            "sampling_note": (
+        segments = cadence_segments([int(entry["lead_hours"]) for entry in series])
+        days = self.build_daily(
+            series=series,
+            cadence_hours=cadence,
+            init_time=ensure_utc(run.init_time),
+        )
+        if len(segments) <= 1:
+            sampling_note = (
                 "Daily summaries group native model steps by West Africa Time (WAT) calendar day. "
                 f"Instantaneous summaries use {cadence}-hourly model output."
                 + (
@@ -1012,7 +1052,30 @@ class ForecastService:
                     if cadence > 1
                     else ""
                 )
-            ),
+            )
+        else:
+            segment_parts: list[str] = []
+            for segment in segments:
+                interval = int(segment["interval_hours"])
+                label = "hourly" if interval == 1 else f"{interval}-hourly"
+                segment_parts.append(
+                    f"{label} from {segment['start_lead_hours']} to {segment['end_lead_hours']} h"
+                )
+            segment_text = ", then ".join(segment_parts)
+            sampling_note = (
+                "Daily summaries group native model steps by West Africa Time (WAT) calendar day. "
+                f"Native cadence changes over the horizon ({segment_text}); instantaneous "
+                "summaries use the native samples listed for each day. True daily extremes may "
+                "occur between native samples."
+            )
+        return {
+            "location": point,
+            "timezone": "Africa/Lagos (WAT, UTC+1, no daylight saving)",
+            "days": days,
+            "day_count": len(days),
+            "sampling_cadence_hours": cadence,
+            "sampling_cadence_segments": segments,
+            "sampling_note": sampling_note,
             "precipitation_note": (
                 "Daily precipitation totals are only reported when native accumulation intervals "
                 "completely and exactly cover the WAT calendar day (00:00–24:00 WAT = 23:00–23:00 UTC). "
@@ -1031,14 +1094,27 @@ class ForecastService:
             "meta": self._point_meta(meta, method),
         }
 
-    def build_daily(self, *, series: list[dict[str, Any]], cadence_hours: int) -> list[dict[str, Any]]:
+    def build_daily(
+        self,
+        *,
+        series: list[dict[str, Any]],
+        cadence_hours: int,
+        init_time: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if not series:
+            return []
+        leads = [int(entry["lead_hours"]) for entry in series]
+        if init_time is None:
+            first = series[0]
+            init = parse_utc(first["valid_time"]) - timedelta(hours=int(first["lead_hours"]))
+        else:
+            init = ensure_utc(init_time)
         by_date: dict[date, list[tuple[datetime, dict[str, Any]]]] = {}
         for entry in series:
             valid = parse_utc(entry["valid_time"])
             local_date = to_lagos(valid).date()
             by_date.setdefault(local_date, []).append((valid, entry))
 
-        expected_steps = 24 // cadence_hours
         days: list[dict[str, Any]] = []
         for day in sorted(by_date):
             items = sorted(by_date[day], key=lambda pair: pair[0])
@@ -1049,6 +1125,9 @@ class ForecastService:
 
             day_start_utc = datetime.combine(day, time(0, 0), tzinfo=LAGOS_TZ).astimezone(timezone.utc)
             day_end_utc = day_start_utc + timedelta(hours=24)
+            expected_steps = expected_steps_for_window(leads, init, day_start_utc, day_end_utc)
+            if expected_steps <= 0:
+                expected_steps = 24 // cadence_hours
 
             # Precipitation intervals are attributed to the WAT calendar day
             # they cover, not the WAT date of their end timestamp. An hourly
@@ -1068,7 +1147,8 @@ class ForecastService:
                 if int(entry["lead_hours"]) <= 0:
                     continue
                 end = parse_utc(entry["valid_time"])
-                start = end - timedelta(hours=cadence_hours)
+                interval_hours = float(entry.get("interval_hours") or cadence_hours)
+                start = end - timedelta(hours=interval_hours)
                 start_local = to_lagos(start)
                 end_local = to_lagos(end)
                 if start_local.date() == day and end_local.date() == day:
@@ -1081,7 +1161,7 @@ class ForecastService:
                     pass
                 else:
                     continue
-                covered_hours += cadence_hours
+                covered_hours += interval_hours
                 intervals_inside += 1
                 p = entry["precipitation_interval_mm"]
                 if p is None:
@@ -1181,6 +1261,8 @@ class ForecastService:
             "grid": meta.get("grid"),
             "frame_lead_hours": meta.get("frame_lead_hours"),
             "frame_step_hours": meta.get("frame_step_hours"),
+            "frame_cadence_segments": cadence_segments(meta.get("frame_lead_hours") or []),
+            "frame_step_note": meta.get("frame_step_note"),
             "provenance": provenance,
         }
 
@@ -1255,7 +1337,10 @@ class ForecastService:
             "frames": frames,
             "frame_count": len(frames),
             "frame_step_hours": meta["frame_step_hours"],
+            "frame_cadence_segments": cadence_segments(frame_leads),
+            "frame_step_note": meta.get("frame_step_note"),
             "native_interval_hours": meta["native_interval_hours"],
+            "native_cadence_segments": cadence_segments(meta["native_step_hours"]),
             "native_step_hours": meta["native_step_hours"],
             "grid": meta["grid"],
             "layers": self.registry.all_layer_metadata(),
@@ -1282,9 +1367,26 @@ class ForecastService:
                 out.append(r)
         return out, missing
 
-    def _layer_missing_reason(self, layer_id: str, lead: int) -> str:
-        if layer_id == "precipitation_3h" and lead == 0:
-            return PRECIPITATION_STEP_ZERO_REASON
+    def _layer_missing_reason(
+        self, layer_id: str, lead: int, meta: dict[str, Any] | None = None
+    ) -> str:
+        if layer_id == "precipitation_3h":
+            if lead == 0:
+                return PRECIPITATION_STEP_ZERO_REASON
+            native_steps = [
+                int(value) for value in (meta or {}).get("native_step_hours") or []
+            ]
+            interval: int | None = None
+            if lead in native_steps:
+                index = native_steps.index(lead)
+                if index > 0:
+                    interval = lead - native_steps[index - 1]
+            if interval is not None and interval != 3:
+                return (
+                    f"3-hour accumulation is not available at lead {lead} h because the "
+                    f"native model step interval is {interval} h. A coarser accumulation is "
+                    "not split into 3-hour values; missing values are preserved as null."
+                )
         return (
             f"No finite values are available for layer '{layer_id}' at forecast step {lead} h. "
             "Missing values are preserved as null."
@@ -1327,7 +1429,9 @@ class ForecastService:
             "available": available,
             "missing_point_count": missing_count,
             "total_point_count": total,
-            "missing_reason": None if available else self._layer_missing_reason(layer_id, lead),
+            "missing_reason": None
+            if available
+            else self._layer_missing_reason(layer_id, lead, meta),
             "units": parameter["units"],
             "provenance": provenance,
         }
@@ -1525,7 +1629,7 @@ class ForecastService:
             raise ApiError(
                 422,
                 "models_not_comparable",
-                "The selected runs share no common 3-hourly forecast valid times.",
+                "The selected runs share no common native map-frame valid times.",
                 {
                     "reason": "no_common_valid_times",
                     "runs": {
@@ -1566,8 +1670,10 @@ class ForecastService:
                     "run_id": runs[m].id,
                     "init_time": iso_utc(runs[m].init_time),
                     "native_interval_hours": metas[m]["native_interval_hours"],
+                    "native_cadence_segments": cadence_segments(metas[m]["native_step_hours"]),
                     "native_step_hours": metas[m]["native_step_hours"],
                     "frame_step_hours": metas[m]["frame_step_hours"],
+                    "frame_cadence_segments": cadence_segments(metas[m]["frame_lead_hours"]),
                     "frame_lead_hours": metas[m]["frame_lead_hours"],
                     "freshness": ctx["provenance"][m]["freshness"],
                 }
@@ -1595,8 +1701,10 @@ class ForecastService:
             "grid": metas[selected[0]]["grid"],
             "comparison_note": (
                 "Both models are compared at identical valid times (UTC) on their common 0.25° "
-                "Nigeria grid. Native step cadence differs (GFS 1-hourly, ECMWF 3-hourly); "
-                "cell-by-cell maps are only offered on common 3-hourly frames."
+                "Nigeria grid. Native step cadence differs and can change over the horizon "
+                "(GFS hourly then 3-hourly; ECMWF 3-hourly then 6-hourly); cell-by-cell maps "
+                "are offered only on common native map frames. 3-hour precipitation is "
+                "unavailable at 6-hourly ECMWF frames and is left null."
             ),
             "forecast_disclaimer": FORECAST_DISCLAIMER,
             "provenance": ctx["provenance"],
@@ -1628,7 +1736,7 @@ class ForecastService:
             raise ApiError(
                 422,
                 "valid_time_not_comparable",
-                f"valid_time {iso_utc(parsed)} is not a common 3-hourly frame for the selected runs.",
+                f"valid_time {iso_utc(parsed)} is not a common native map frame for the selected runs.",
                 {
                     "valid_time": iso_utc(parsed),
                     "common_frame_valid_times": [iso_utc(dt) for dt in common_frames],
@@ -1691,7 +1799,7 @@ class ForecastService:
                 "missing_reason": (
                     None
                     if available
-                    else self._layer_missing_reason(parameter, int(lead))
+                    else self._layer_missing_reason(parameter, int(lead), meta)
                 ),
                 "provenance": ctx["provenance"][model_id],
             }

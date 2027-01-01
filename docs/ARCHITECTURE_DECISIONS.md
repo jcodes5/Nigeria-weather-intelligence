@@ -32,7 +32,7 @@ These records capture the significant decisions made while delivering the first 
 - Local development needs no cloud account; the API never exposes filesystem paths.
 - An Azure Blob driver implementing the same protocol is the intended replacement (planned; uses `NWI_AZURE_STORAGE_*` settings shown as comments in `.env.example`). Code that currently calls `storage.path()` for xarray/cfgrib reads is local-specific; an Azure driver will require streaming/range-readable dataset access or a local cache step in the processing job. This is an explicit design task for the cloud milestone.
 
-**Status:** local driver implemented and verified; Azure Blob driver deferred.
+**Status (Phase 2 update):** Azure Blob driver implemented and covered by fake-client/Azurite-gated tests; see ADR-016. The local driver remains the default.
 
 ---
 
@@ -49,6 +49,8 @@ These records capture the significant decisions made while delivering the first 
 - State/location rows store names, codes, centroids, coordinates, aliases and search text; full boundary geometry is served from versioned GeoJSON files rather than PostGIS geometries. Spatial point-in-polygon work (state overview aggregation) uses shapely on the GeoJSON geometry.
 - PostgreSQL/PostGIS migration, spatial indexes, least-privilege roles and backups are deferred to the cloud milestone; no migrations tool (e.g. Alembic) has been introduced yet.
 - SQLite is suitable for single-process local use only; concurrent API workers/jobs in production require PostgreSQL.
+
+**Phase 2 update:** Alembic migrations, psycopg 3 URL normalisation and PostgreSQL JSONB support are implemented; see ADR-017. PostGIS geometry tables remain deferred.
 
 ---
 
@@ -173,6 +175,8 @@ These records capture the significant decisions made while delivering the first 
 
 **Consequences.** Locally, one command gets from provider catalogue to API-served data. There is no cron/queue/container scheduler yet; production maps each stage to scheduled/triggered Container Apps Jobs (or equivalent) with external scheduling, retries and dead-letter handling added in the deployment milestone. `EXPIRED` is defined but no retention job sets it yet.
 
+**Phase 2 update:** The internal scheduler loop (`nwi-pipeline loop`), tick, retries/backoff, dead-letter job states, stale-run recovery, cross-process lock and retention (setting `EXPIRED` and deleting artifacts) are implemented; see ADR-018. External orchestration (Container Apps Jobs/cron) remains a deployment task.
+
 ---
 
 ## ADR-013 — Configuration, secrets and public/privileged separation
@@ -197,6 +201,8 @@ These records capture the significant decisions made while delivering the first 
 
 **Consequences.** Build and typecheck pass; 23 unit tests cover pure utilities (formatting, colour mapping, chart option construction, i18n helpers). Browser end-to-end automation, screen-reader audit, contrast verification against WCAG 2.2 AA, keyboard walkthrough on mobile and low-end Android testing are pending. The UI is responsive by CSS design but has not been tested on physical devices.
 
+**Phase 2 update:** Playwright browser E2E + axe scans, mobile 390 px overflow checks, keyboard/skip-link checks, reduced-motion checks and lab web-vitals probes are implemented; MapLibre GL 6's worker is self-hosted and loading-state layout reserves reduce CLS. Screen-reader walkthroughs, physical devices and low-end Android testing remain pending; see ADR-020.
+
 ---
 
 ## ADR-015 — Offline deterministic test fixture
@@ -206,6 +212,174 @@ These records capture the significant decisions made while delivering the first 
 **Decision.** `tests/synthetic.py` builds a temporary SQLite database, local storage, synthetic xarray datasets, metadata and overview artifacts for a GFS run (hourly steps, one injected missing NE-corner cell at lead 3 h, a superseded run and a failed run) and an ECMWF run (3-hourly steps), plus state/location rows. Science, validation, database, daily and API tests use this fixture; API tests use `create_app(settings, db=..., storage=...)`, not the module-level live app. Live verification is done separately against real cycles and reported as such.
 
 **Consequences.** `pytest -q` runs in ~19 s with 58 passing tests and one third-party Starlette/httpx deprecation warning. Synthetic values are clearly test-only and never enter production data paths. Future work should add contract tests for Postgres and browser E2E tests separately.
+
+**Phase 2 update:** The fixture now also drives the Playwright E2E fixture API (`scripts/e2e_fixture_api.py`) and the load probe; the Python suite has grown with migrations, storage, operations and health tests (see `docs/PHASE2_REPORT.md` for exact final counts), and PostgreSQL/Azurite integration tests are env-gated.
+
+---
+
+## ADR-016 — Object storage portability: LocalStorage and Azure Blob Storage
+
+**Context.** ADR-002 deferred the Azure Blob driver and noted that production code still used local paths for xarray/cfgrib reads. Phase 2 needed PostgreSQL/Azure parity for local Docker testing (Azurite) and future Azure deployment without provisioning cloud resources.
+
+**Decision.**
+- Keep the `ObjectStorage` protocol in `nwi_core.storage` with `write_file`, `materialize` (context-managed local path), `delete`, `delete_prefix`, `list_keys`, `check`, and JSON/bytes helpers. Keys are relative POSIX paths; `normalize_key` rejects empty keys, `.`/`..` traversal segments, backslash-normalises, strips leading slashes and rejects `:` in the first segment.
+- `LocalStorage` roots keys under `NWI_DATA_DIR`. `AzureBlobStorage` supports either a connection string (Azurite or account key) or `NWI_AZURE_STORAGE_ACCOUNT_URL` + `DefaultAzureCredential` (managed identity), applies an optional `NWI_AZURE_STORAGE_PREFIX`, is compatible with Azurite, lazy-imports Azure SDKs, and cleans up temporary downloads after `materialize`.
+- Pipeline/processing/API code reads artifacts through `materialize()` and writes through `write_file()`; the previous production coupling to `LocalStorage.path()`/`ensure_parent()` was removed. `get_storage()` selects `local` or `azure_blob` from `NWI_STORAGE_DRIVER`.
+- `GET /api/v1/health` calls `storage.check()`; a failed check yields `status: degraded` and `storage_unavailable` warning.
+
+**Consequences.**
+- Localhost defaults are unchanged and need no cloud account; Docker Compose can exercise the real Azure Blob API locally via Azurite.
+- Remote reads download a temporary copy (disk/latency cost), not streaming/range reads; acceptable for the current 57 × 47 / 48 h artifacts. Revisit if artifacts grow substantially.
+- Azure SDK packages (`azure-storage-blob`, `azure-identity`) live in the `[azure]`/`[all]` extras and are installed in the container image; local tests without extras still work through the fake client/local driver.
+- The driver attempts to create a missing container on initialisation but does not rely on that succeeding (managed identities may lack create rights); `check()` reports a clear error if the container/credentials are wrong.
+- Azurite and managed-identity paths are covered by tests/fakes, and the env-gated live Azurite contract test passed locally (1 January 2027); live Azure provisioning has not been done.
+
+---
+
+## ADR-017 — PostgreSQL portability and Alembic schema migrations
+
+**Context.** ADR-003 deferred migrations and PostgreSQL support. Production/cloud parity requires reproducible schema creation, PostgreSQL JSON types, and a safe alternative to the development `create_all` convenience.
+
+**Decision.**
+- Use SQLAlchemy 2 with `psycopg` 3 for PostgreSQL; `normalize_database_url` maps `postgres://`, `postgresql://` and `postgresql+psycopg2://` URLs to `postgresql+psycopg://`. Non-SQLite engines use `pool_pre_ping=True`.
+- Define a `JSONColumn` type that uses PostgreSQL `JSONB` and SQLite JSON. All 8 tables and indexes are captured in Alembic revision `1d2e482d300c` (`migrations/versions/1d2e482d300c_initial_schema.py`).
+- `NWI_DATABASE_AUTO_CREATE` stays `true` for local development convenience but production sets it `false` and runs `alembic upgrade head` first (Compose `migrate` service; migration is a prerequisite for API/worker). `init_database` still seeds reference data idempotently.
+- `migrations/env.py` resolves the database URL from `-x url=...`, `alembic.ini`, then `Settings`; supports offline SQL generation and SQLite/PostgreSQL online runs. The local `data/nwi.db` is stamped at head.
+
+**Consequences.**
+- One schema definition path for local SQLite and PostgreSQL; migrations are reviewable and reversible for the initial schema (verified upgrade/downgrade on SQLite and offline PostgreSQL DDL showing `JSONB`).
+- Schema evolution now requires an Alembic revision. Development databases created before Alembic must be stamped/migrated deliberately.
+- PostgreSQL live tests are env-gated (`NWI_TEST_POSTGRES_URL`); they passed locally against the Compose PostGIS container on 1 January 2027, and CI runs them against a PostGIS service container. No PostgreSQL server was provisioned in Azure.
+- JSONB is used for metadata/overview fields, but PostGIS geometry tables and spatial indexes remain deferred (state geometry stays GeoJSON; aggregation uses shapely).
+- `create_all` can still create tables in development; production must not rely on it.
+
+---
+
+## ADR-018 — Operations hardening: locks, retries, scheduler, retention and health
+
+**Context.** ADR-012 deferred retries/dead-letter handling, recovery and retention; the production plan calls for idempotent scheduled jobs, safe recovery, stale-data indicators and cost control. Phase 2 needed these locally without adding cloud queues.
+
+**Decision.**
+- **Structured logging** (`nwi_core.logging`): JSON-lines by default (`NWI_LOG_JSON=true`) with timestamp, level, logger, message and optional fields (`event`, `request_id`, `method`, `path`, `status_code`, `duration_ms`, `run_id`, `model_id`, `job_id`, attempts, status, deleted objects). API request middleware echoes/generates `X-Request-ID`, logs `http.request`, and adds `X-Content-Type-Options`/`Referrer-Policy` headers.
+- **Pipeline lock** (`nwi_core.locking`): PostgreSQL session advisory lock key `0x4E574950` or atomic SQLite lock file `NWI_DATA_DIR/.pipeline.lock` with stale takeover after `NWI_PIPELINE_LOCK_STALE_MINUTES`. Shared by `run` and scheduler ticks.
+- **Retries/dead-letter**: each ingest/process/recovery stage retries up to `NWI_PIPELINE_MAX_ATTEMPTS` with exponential backoff; exhausted jobs are marked `DEAD_LETTER`, retryable attempts `RETRYING`, successes `SUCCEEDED`; runs remain `FAILED` without replacing the published cycle.
+- **Stale-run recovery**: `recover_stale_runs` reprocesses abandoned `VALIDATING`/`PROCESSING` runs older than `NWI_PIPELINE_STALE_RUN_MINUTES` only if newer than the model's current published run.
+- **Scheduler**: `scheduler_tick` runs lock → recovery → retention → ingest/process and returns `ok`/`busy`/`degraded`/`failed`; `scheduler_loop` repeats at `NWI_PIPELINE_LOOP_INTERVAL_MINUTES`, catches per-tick exceptions and is the container worker entry point. CLI adds `retention [--dry-run]`, `tick`, `loop [--once] [--max-iterations]`.
+- **Retention** (`nwi_scheduling.retention`): never touches the current published run; keeps at least `NWI_RETENTION_KEEP_SUPERSEDED_PER_MODEL` superseded cycles and only expires superseded/FAILED/abandoned runs older than `NWI_RETENTION_OLDER_THAN_HOURS`; deletes raw/processed objects through the storage driver, marks products `EXPIRED` and sets run status `EXPIRED` with audit metadata. Explicit API requests for expired runs return 410 `run_expired`.
+- **Health/freshness**: `/api/v1/health` checks database and storage, reports latest published run, data age, freshness, stale models and warnings (`stale_forecast:<model>`, `no_published_runs`, `storage_unavailable`); storage failure yields `degraded`, database failure 503 `database_unavailable`.
+
+**Consequences.**
+- Overlapping manual/scheduled runs are prevented across processes; crashed runs recover without letting an old cycle supersede a newer one.
+- Retention is automated in scheduler ticks and via CLI; expired runs remain auditable but artifacts are gone (by design).
+- No Redis/shared cache or external queue: only one pipeline holder runs at a time and API cache remains per-process. Scheduler loop is a single process managed by container restart policy.
+- No metrics/tracing/alerts backend yet; health fields are designed to be polled by Azure Monitor/alerting later.
+- Recovery/retry/retention paths are covered by offline tests; the Compose worker also passed an idempotent rerun and retention dry run locally on 1 January 2027. No cloud scheduling exists yet.
+
+---
+
+## ADR-019 — Local containerisation, Compose parity and CI
+
+**Context.** The architecture baseline targets Azure Container Apps/Jobs; Phase 2 is local-first with no cloud provisioning. Developers need a reproducible local stack and CI that matches production packaging.
+
+**Decision.**
+- Root `Dockerfile`: Python 3.12-slim, installs local packages (`weather-utils[all]`, ingestion, processing, scheduling, API), runs as non-root user `nwi`, `NWI_DATA_DIR=/data`, default command `nwi-api`; used by API, migration and worker services. ecCodes native libraries come from the Linux `eccodeslib` wheel, confirmed by the local image build and live pipeline run.
+- `apps/web/Dockerfile`: node:22-alpine multi-stage build using `npm ci`, Next.js `output: "standalone"`; `NWI_API_INTERNAL_URL` is a build arg (default `http://api:8000` for Compose) because Next.js bakes rewrites at build time. Copies `.next/standalone`, `.next/static` and `public`; runs as non-root `nextjs`.
+- `docker-compose.yml`: PostgreSQL/PostGIS 16, Azurite Blob, one-shot `migrate` (`alembic upgrade head`), `api`, `web`, and opt-in `worker` profile (`nwi-pipeline loop`); healthchecks and named volumes; development-only credentials; no Azure resources created. `.dockerignore` files keep local data/artifacts out of build contexts. Host ports are interpolated via optional `NWI_POSTGRES_HOST_PORT`/`NWI_API_HOST_PORT`/`NWI_AZURITE_HOST_PORT`/`NWI_WEB_HOST_PORT` overrides. Container-internal PostgreSQL/Azurite settings are fixed in Compose so host `.env` values (e.g. `NWI_STORAGE_DRIVER=local`) cannot leak into containers. The Postgres healthcheck uses TCP via `127.0.0.1` to avoid racing `migrate` against the PostGIS image's temporary initdb server.
+- GitHub Actions `.github/workflows/ci.yml`: `python` job with PostgreSQL and Azurite services (creates `nwi_test`, runs pytest), `web` job (typecheck, Vitest, Chromium install, production build against fixture on 8001, Playwright E2E/axe, failure report artifact), `docker` job (builds both images and validates compose).
+- Secrets remain environment-only; `.env.example` documents local, PostgreSQL/Azure Blob and operational settings.
+
+**Consequences.**
+- Local Compose closely mirrors planned Azure managed services (Postgres, Blob API, migrations, API, web, scheduled worker) without cloud cost.
+- Verified locally on 1 January 2027 on Docker Desktop 29.10.1: all three images built (~1.19 GB API/migrate/worker, ~341 MB web), a clean Compose stack started with `migrate` exit 0 at head `1d2e482d300c` and healthy API/web, and the worker container published live GFS `gfs-20270101T12Z` (49 steps) and ECMWF `ecmwf-20270101T06Z` (17 steps) runs to PostgreSQL + Azurite. API/web/data smoke, an idempotent rerun, retention dry run and the env-gated PostgreSQL/Azurite pytest tests (80 passed) also passed. Runtime defects found and fixed during this verification: Azure Blob SDK 12.31.1 removed `BlobClient.download_to_filename` (switched to `download_blob().readinto(...)`), PostGIS healthcheck race, host `.env` storage leakage into Compose, and host-port overrides. See `docs/PHASE2_REPORT.md` section 3.
+- Remaining gaps: GitHub Actions CI is written but not yet executed on GitHub; Compose web was smoke-tested at HTTP/API level only, not with Playwright/axe against the live stack; no container runtime test on Linux CI or Azure.
+- Web image must be rebuilt when `NWI_API_INTERNAL_URL` changes; for Azure it must point at the API internal URL.
+- Docker Compose local credentials are intentionally simple and must never be reused in Azure. No infrastructure-as-code or deployment workflow exists yet.
+
+---
+
+## ADR-020 — Browser E2E, accessibility, lab performance and load QA harness
+
+**Context.** Milestone 1 had unit tests, typecheck, build and HTTP probes but no real-browser automation, accessibility audit, layout-shift measurement or HTTP load probe. The PRD targets WCAG 2.2 AA, responsive design, reduced motion and performance awareness without unsupported capacity claims.
+
+**Decision.**
+- Add Playwright (`@playwright/test` + `@axe-core/playwright`) under `apps/web/e2e/` with a deterministic fixture API (`scripts/e2e_fixture_api.py`) backed only by `tests.synthetic` in a temporary directory, and run against the production standalone server via `scripts/start-standalone.mjs`.
+- `e2e/app.spec.ts`: core page/navigation/search/forecast/map/compare/models/data journeys, error/empty states, keyboard/skip-link/focus checks, mobile 390 px horizontal-overflow checks, reduced-motion check, and axe scans across all six routes plus compare map. Resolve violations found (MapLibre canvas tab stops, label-content-name-mismatch, scrollable table regions).
+- Self-host the MapLibre GL 6 worker (`public/maplibre-gl-worker.mjs` copied from `node_modules` in `predev`/`prebuild`; gitignored) and call `setWorkerUrl` because Next.js bundling broke the default worker URL.
+- Add `.loading-reserve` min-height to primary loading cards to reduce loading-state Cumulative Layout Shift, and make scrollable `.table-wrap` regions keyboard-focusable with labels.
+- `e2e/perf.spec.ts`: lab web-vitals probe (LCP, CLS, TTFB, DCL, load, resource/JS transfer bytes) on five pages with loose local guardrails (LCP < 6000 ms, CLS < 0.25), merging results into gitignored `test-results/vitals.json`.
+- `scripts/load_test.py`: dependency-free threaded HTTP probe (default in-process synthetic fixture, round-robin across 12 GET endpoints, gzip, p50/p90/p95/p99 and error stats, optional `--json-out`). It is a local regression probe, not a production capacity claim.
+
+**Consequences.**
+- Repeatable offline browser QA/accessibility regression checks and lab vitals run locally and in CI without live providers or production data.
+- Current coverage is Chromium desktop headless + 390 px viewport emulation; no WebKit/Firefox, physical devices, screen-reader walkthrough or field-network measurements. Lab vitals depend on machine/fixture and are not user-facing performance claims.
+- Load-probe numbers reflect an in-process fixture on one machine; no conclusion about production concurrency/capacity.
+- Playwright/axe caught and fixed real issues (worker asset, accessibility, CLS); screenshots/traces kept only on failure; report/vitals directories gitignored.
+- Docker/PostgreSQL/Azurite runtime integration is verified locally (ADR-019, `docs/PHASE2_REPORT.md` section 3); Azure deployment and CI execution on GitHub remain unverified.
+
+---
+
+## ADR-021 — Azure Integration-stage IaC, OIDC deployment workflow and smoke gate (prepared offline)
+
+**Context.** Phase 2 completed local container/migration/operations hardening and the Compose stack parity run. The Implementation Plan calls for an Azure Integration stage (Container Apps API/jobs, Blob Storage, PostgreSQL test instance, budget caps, short retention) and Weeks 15–16 hardening/release. No Azure resources were to be provisioned without explicit approval, so the next phase needed reviewable infrastructure and deployment automation that could be validated offline first.
+
+**Decision.**
+- Add two Bicep templates under `infra/bicep/`:
+  - `foundation.bicep`: Log Analytics workspace, Storage account with shared-key/anonymous access disabled and private `nwi-data` container, ACR Basic (admin user disabled), PostgreSQL Flexible Server 16 (`Standard_B1ms`, 32 GB, 7-day backups, `AllowAzureServices` firewall rule for integration), Container Apps environment, user-assigned identities and least-privilege role assignments, action group and monthly budget alerts.
+  - `apps.bicep`: internal-ingress API Container App (`ca-*-api-*`), external-ingress web Container App (`ca-*-web-*`), manual migration job (`alembic upgrade head`), scheduled pipeline tick job (`nwi-pipeline tick`, cron `30 */6 * * *` UTC), probes, scale-to-zero, and an Azure Monitor scheduled query alert for API 5xx logs.
+- Use managed identity for storage and ACR access: `apiIdentity` has `AcrPull` + `Storage Blob Data Contributor` (API, migration and pipeline jobs; `AZURE_CLIENT_ID` set for `DefaultAzureCredential`), `webIdentity` has only `AcrPull`. No storage account keys. The PostgreSQL password is a secure deployment parameter stored as a Container Apps secret (`database-url`) with URL-encoding; Key Vault is not wired yet.
+- Deploy in two stages via `.github/workflows/deploy-azure.yml` (`workflow_dispatch`, OIDC, GitHub environment `azure-integration`/`azure-staging`): foundation → build/push SHA-tagged API and web images (web built with `NWI_API_INTERNAL_URL=https://<api-app>.internal.<default-domain>`) → apps/jobs → migration job → optional initial pipeline tick → smoke check. Support `image_tag`, `skip_migration` and `skip_pipeline_run` for rollback/redeploy. The workflow requires `Contributor`, `User Access Administrator` and `AcrPush` on the deployment identity; no long-lived Azure credentials.
+- Add dependency-free `scripts/smoke_check.py` to check pages, health (DB/storage/freshness), expected published models, models list, location search, point forecast, map frames and two-model comparison, failing on stale data unless `--allow-stale`.
+- Add an `infra` CI job that builds both Bicep templates with `az bicep build` (no Azure auth).
+
+**Consequences.**
+- Locally validated on 1 January 2027 with Bicep CLI 0.50.24 (both templates exit 0, no diagnostics), YAML parse + Git Bash syntax checks across workflow shell blocks, and the smoke checker against the standalone build + synthetic fixture (11/0 with stale allowed; intentional stale failure 10/1 without it). Offline pytest remained 78 passed, 2 skipped.
+- No Azure resources, role assignments, images, jobs, alerts, budgets, restore drills or rollback drills were exercised in Azure; the workflow and new CI job have not run on GitHub. Region/free-tier availability, OIDC, managed-identity pulls, internal HTTPS DNS, migration/pipeline jobs and the Log Analytics alert query require first-deployment validation.
+- Integration-stage security boundaries are explicit: integration-stage PostgreSQL public access + Azure-services firewall and admin DB login; no Key Vault, VNet/private endpoints, custom domain/HSTS/WAF, rate limiting, dependency/image scanning, stale/job-failure alerts or restore drill yet. These remain public/production-launch gates.
+- Detailed operating instructions are in `infra/bicep/README.md`, `docs/RUNBOOK.md` §9–§10 and `docs/PHASE3_REPORT.md`.
+
+---
+
+## ADR-022 — Seven-day (168 h) horizon with provider-native mixed cadence
+
+**Context.** The PRD P0 requirement NWI-POINT-003 targets daily forecasts up to 7 days where source data permits, and `docs/ASSESSMENT.md` P0 item 4 calls for extending the horizon with honest cadence/coverage flags and measured footprint. Phase 3 prepared Azure deployment offline; the next unblocked product milestone is the 7-day horizon. Providers do not publish hourly steps across 7 days: GFS 0.25 pgrb2 is hourly through 120 h then 3-hourly; ECMWF IFS Open Data 0.25 is 3-hourly through 144 h then 6-hourly, and 06/18 UTC cycles end at 144 h.
+
+**Decision.**
+- Change the default `NWI_INGEST_LEAD_HOURS` from 48 to **168 h (7 days)**; shorter horizons (including 48 h) remain supported.
+- Define explicit provider-native schedules in `gfs.py`/`ecmwf.py`:
+  - GFS: hourly 0–120 h, then 3-hourly 123–168 h = **137 native steps** at 168 h; maximum 384 h; horizons above 120 h must end on a 3-hourly step.
+  - ECMWF: 3-hourly 0–144 h, then 6-hourly 150–168 h = **53 native steps** at 168 h; horizons above 144 h must end on a 6-hourly step; 06/18 UTC cycles naturally fall back to 00/12 UTC cycles for 168 h because later step indexes are absent.
+- Map frames are native steps on the 3-hourly grid: **57 GFS frames** (`0..168` every 3 h) and **53 ECMWF frames** (`0..144` every 3 h, then 150/156/162/168 h). No intermediate 3-hourly ECMWF frames are invented between 144 and 168 h.
+- Represent cadence explicitly in shared `nwi_core.cadence` helpers and API metadata: `native_cadence_segments` and `frame_cadence_segments` (`{start_lead_hours, end_lead_hours, interval_hours}`), base `native_interval_hours`, and per-entry `interval_hours`. `hourly_complete` is true only when every hour 0..last lead exists (so a 48 h GFS run is true; a 168 h GFS/ECMWF run is false).
+- Processing derives each precipitation interval over the actual native step difference (GFS 1 h then 3 h; ECMWF 3 h then 6 h) using the shortest provider APCP window for GFS. `precipitation_3h` is computed only when native intervals exactly tile a 3 h window: GFS hourly sums or native 3 h interval totals; ECMWF 3 h intervals through 144 h; ECMWF 6-hourly late frames are left missing with an explicit `missing_reason` rather than splitting a 6 h accumulation.
+- Daily aggregation uses each entry's `interval_hours` and derives `steps_expected` from the native cadence schedule (including mixed-cadence transition days). WAT-day precipitation totals are still returned only when native intervals exactly tile 24 h with no missing intervals; crossing-midnight intervals are never split. The first/last partial days and non-tilable cadence days keep explicit coverage/reason flags.
+- Web UI derives horizon/cadence labels from API segments instead of hardcoding 48 h or fixed cadence; timeline ticks use lead-time position; precipitation table columns show per-row intervals; the E2E/fixture API uses a 168 h synthetic run while Python unit tests keep the 48 h fixture for regression parity and add dedicated 168 h coverage.
+- Update provider notes, parameter config, Bicep `ingestLeadHours` default, `.env.example`, API/DATA_SOURCES/RUNBOOK/README and Phase 4 report.
+
+**Consequences.**
+- A default 168 h cycle increases raw/processed volumes, ingestion requests and map frames substantially compared with 48 h (GFS 137 vs 49 filtered files; ECMWF 53 vs 17 steps/selected GRIB sets). Measure and account for this in storage/bandwidth/retention budgets; the live verification footprint is recorded in `docs/PHASE4_REPORT.md`.
+- ECMWF 168 h forecasts are only available on 00/12 UTC cycles; 06/18 UTC cycles can still publish shorter horizons if requested explicitly. The scheduler retries later cycles; freshness/staleness labels remain unchanged.
+- ECMWF 6-hourly late frames have temperature/humidity/wind but no `precipitation_3h`; compare mode likewise shows null ECMWF rainfall at those common frames. Daily precipitation totals remain sparse/null where native intervals cannot tile a WAT day, including later GFS 3-hourly intervals that cross WAT midnight.
+- No schema migration is required: existing run columns and metadata JSON accommodate the longer step lists and new cadence fields; old 48 h runs remain readable with computed cadence segments.
+- New tests cover provider schedules, cadence helpers, exact/missing 3 h accumulation, 168 h API/map/daily/comparison semantics and frontend formatting; existing 48 h tests continue to pass. LGA, translation review, verified observations, additional variables and Azure deployment remain open.
+
+---
+
+## ADR-023 — Release/security gates: rate limiting, headers, scanning, least-privilege DB role and restore drill
+
+**Context.** `docs/ASSESSMENT.md` P0 item 3 and `docs/RUNBOOK.md` §10 require rate limiting, HTTPS/HSTS, restricted CORS, least-privilege database roles, dependency/image scanning and rollback/restore procedures before public launch. Phase 3 prepared Azure IaC but nothing is provisioned; Phase 4 delivered the 7-day horizon. The remaining unblocked gates can be implemented and verified locally first.
+
+**Decision.**
+- **Rate limiting:** add an in-process fixed-window limiter (`nwi_api.rate_limit`) for `/api/v1/*` (health, docs, root and OPTIONS exempt), returning HTTP 429 with the standard error envelope (`rate_limited`), `Retry-After` and `X-RateLimit-*` headers. Client key is the socket peer or, only when `NWI_RATE_LIMIT_TRUST_FORWARDED_FOR=true`, the rightmost `X-Forwarded-For` entry (trusted edge value). Settings default disabled locally; Bicep enables it on the API container (`300 req/60 s`, trusted proxy mode). Middleware ordering keeps request logging, request-ID/CORS and security headers on 429 responses.
+- **Headers/HTTPS/CORS:** API middleware and Next.js config add `X-Frame-Options: DENY`, `Permissions-Policy` and `Strict-Transport-Security: max-age=31536000` alongside existing headers; CORS stays GET/OPTIONS/non-credentialed with allowlist and tests for allowed/denied origins/preflight. Container Apps ingress in Azure terminates HTTPS; API stays internal-ingress only.
+- **Supply chain:** CI `security` job runs `pip-audit --skip-editable` and `npm audit --audit-level=high`; Docker job runs Trivy HIGH/CRITICAL image scans (ignore-unfixed, os+library); add Dependabot config for pip/npm/Docker/GitHub Actions.
+- **Least-privilege DB role:** add `scripts/provision_db_role.py` (idempotent create/update; validates role/password; grants CONNECT/schema USAGE/table+sequence DML + default privileges; revokes CREATE on `public` and write on `alembic_version`). Copy into the API/worker image. Bicep adds a manual `job-*-db-role-*` job; API/pipeline use `app-database-url`, migration/db-role jobs use `admin-database-url`; workflow requires `NWI_APP_DB_PASSWORD` and runs migration → db-role → pipeline.
+- **Backup/restore and release governance:** verify local `pg_dump`/`pg_restore` drill against Compose PostgreSQL 16 (restored 9 tables, Alembic head, marker data). Add `docs/RELEASE_CHECKLIST.md` with pre-release gates, rollback via `image_tag` + skip flags, ingestion pause/faulty-product procedure, DB/storage recovery and local vs Azure-pending status; update RUNBOOK §6/§9/§10 and API docs.
+
+**Consequences.**
+- Local verification: 94 passed/2 skipped Python tests (includes 5 security + 3 DB-role script tests), 27 Vitest tests, typecheck/build, 27 browser E2E tests (including security headers), pip-audit/npm audit clean locally, Bicep build clean, workflow shell syntax clean, live PostgreSQL 16 role/permission checks and backup/restore drill passed.
+- Rate limiting is **per-process** and local-default-off; a shared store (Redis) or edge limiting is required before scaling API replicas. Bicep enables it and trusts rightmost XFF, which must be verified against Container Apps logs after deployment.
+- CI/Trivy/Dependabot have not run on GitHub; Trivy may report base-image findings on first run. Docker images were not rebuilt after adding the DB-role script/HSTS/rate-limit code (CI builds fresh); Compose was not re-run end-to-end in Phase 5 (only Compose PostgreSQL 16 for role/restore drills).
+- Still open: Key Vault secret references, VNet/private endpoints, custom domain/WAF, Azure deployment/rollback/alert/restore drills, stale/job-failure alerts, auth/admin/audit logging, multi-replica shared cache/rate-limit store, product gaps (LGA, translations, observations, difference view).
 
 ---
 
@@ -220,3 +394,8 @@ These records capture the significant decisions made while delivering the first 
 7. Translation review workflow and release gate for the four non-English locales.
 8. Azure region, sizing, budget envelope and exact managed service choices (including Redis/queue); retention periods for raw GRIB, processed datasets and logs.
 9. User accounts/preferences storage (only reserved for later if needed; basic forecasts remain account-free).
+10. Azure Integration deployment execution, role-provisioning automation and staging/production IaC refinements (Bicep templates and OIDC workflow are prepared and locally validated in ADR-021; nothing is deployed; Key Vault wiring remains).
+11. Multi-replica shared rate-limit store/edge protection, authentication/admin controls, audit logging and abuse protection for public endpoints (single-replica in-process rate limiting, headers and CORS tests are implemented in ADR-023 and enabled in Bicep).
+12. Shared cache/queue (e.g. Redis) if multi-replica APIs or concurrent pipeline writers are needed beyond the current in-process cache and single pipeline lock.
+13. Production monitoring dashboards, stale/job-failure alerting, Azure PITR/restore and rollback drills, VNet/private endpoints, custom domain/TLS/WAF, quotas and validated cost budgets (Log Analytics, an API 5xx query alert, action group and budget alerts are defined in Bicep but not deployed; local PostgreSQL backup/restore drill and release checklist are implemented in ADR-023).
+14. Streaming/range artifact reads from Blob and PostGIS geometry tables for future LGA/spatial products.

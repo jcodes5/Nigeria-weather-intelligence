@@ -26,6 +26,9 @@ const nextConfig: NextConfig = {
             key: "Permissions-Policy",
             value: "geolocation=(), microphone=(), camera=(), payment=()",
           },
+          // Browsers ignore HSTS on plain HTTP (local dev); Container Apps
+          // terminates HTTPS in front of the web app in Azure.
+          { key: "Strict-Transport-Security", value: "max-age=31536000" },
         ],
       },
     ];

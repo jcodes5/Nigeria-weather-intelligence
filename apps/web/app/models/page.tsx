@@ -6,6 +6,10 @@ import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/Feedback";
 import { useApp } from "@/components/Providers";
 import { FreshnessBadge, StatusPill } from "@/components/StatusBadge";
 import { useApi } from "@/lib/api";
+import {
+  cadenceSegmentsLabel,
+  cadenceShortLabel,
+} from "@/lib/cadence";
 import { formatWat, formatUtc } from "@/lib/format";
 import type {
   CompareResponse,
@@ -17,13 +21,6 @@ const MODEL_LABELS: Record<string, string> = {
   gfs: "NOAA GFS",
   ecmwf: "ECMWF IFS",
 };
-
-function cadenceLabel(intervalHours: number | null | undefined): string {
-  if (intervalHours === 1) return "1-hour native steps";
-  if (intervalHours === 3) return "3-hour native steps";
-  if (!intervalHours) return "—";
-  return `${intervalHours}-hour native steps`;
-}
 
 export default function ModelsPage() {
   const { mode } = useApp();
@@ -94,9 +91,18 @@ export default function ModelsPage() {
                     Cycles {m.cycle_hours_utc.map((h) => `${String(h).padStart(2, "0")}Z`).join(" / ")}
                   </span>
                   <span className="tag">
-                    {cadenceLabel(m.latest_run?.native_interval_hours ?? null)}
+                    {cadenceSegmentsLabel(
+                      m.latest_run?.native_cadence_segments,
+                      m.latest_run?.native_interval_hours ?? null,
+                    )}
                   </span>
-                  <span className="tag">3-hourly map frames</span>
+                  <span className="tag">
+                    {cadenceShortLabel(
+                      m.latest_run?.frame_cadence_segments,
+                      m.latest_run?.frame_step_hours ?? 3,
+                    )}{" "}
+                    map frames
+                  </span>
                   <span className="tag">{m.licence}</span>
                 </div>
 
@@ -191,8 +197,8 @@ export default function ModelsPage() {
               <div>
                 <h2 className="card__title">Side-by-side comparability</h2>
                 <p className="card__note">
-                  Comparison uses the latest published run of each model on their common 3-hourly
-                  valid times and identical 0.25° Nigeria grid.
+                  Comparison uses the latest published run of each model on their common native
+                  map-frame valid times and identical 0.25° Nigeria grid.
                 </p>
               </div>
               <div className="row">
@@ -222,7 +228,7 @@ export default function ModelsPage() {
                 <p className="card__note">{compare.data.comparison_note}</p>
                 <div className="grid grid--4">
                   <div className="stat">
-                    <span className="stat__label">Common 3-hourly frames</span>
+                    <span className="stat__label">Common map frames</span>
                     <span className="stat__value">{compare.data.common_frame_valid_time_count}</span>
                     <span className="stat__sub">
                       {compare.data.common_valid_time_count} common native valid times
@@ -236,7 +242,11 @@ export default function ModelsPage() {
                       </span>
                       <span className="stat__sub">
                         <span className="mono">{m.run_id}</span> ·{" "}
-                        {cadenceLabel(m.native_interval_hours)} · {m.frame_lead_hours.length} frames
+                        {cadenceSegmentsLabel(
+                          m.native_cadence_segments,
+                          m.native_interval_hours,
+                        )}{" "}
+                        · {m.frame_lead_hours.length} frames
                       </span>
                     </div>
                   ))}
@@ -252,11 +262,11 @@ export default function ModelsPage() {
                     <div
                       className="table-wrap"
                       role="region"
-                      aria-label="Common 3-hourly valid times and model lead times"
+                      aria-label="Common map-frame valid times and model lead times"
                       tabIndex={0}
                     >
                       <table className="data-table">
-                        <caption>Common 3-hourly valid times and model lead times</caption>
+                        <caption>Common map-frame valid times and model lead times</caption>
                         <thead>
                           <tr>
                             <th scope="col">Valid time (WAT)</th>

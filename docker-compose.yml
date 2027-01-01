@@ -16,9 +16,11 @@ x-api-env: &api-env
   NWI_DATABASE_AUTO_CREATE: "false"
   NWI_GEOGRAPHY_DIR: /app/datasets/geography
   NWI_PARAMETER_CONFIG: /app/datasets/parameter-config/parameters.json
-  NWI_STORAGE_DRIVER: ${NWI_STORAGE_DRIVER:-azure_blob}
-  NWI_AZURE_STORAGE_CONNECTION_STRING: ${NWI_AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
-  NWI_AZURE_STORAGE_CONTAINER: ${NWI_AZURE_STORAGE_CONTAINER:-nwi-data}
+  # Hard-coded for the Compose network: host .env storage values (e.g. local
+  # filesystem or a 127.0.0.1 Azurite endpoint) must not leak into containers.
+  NWI_STORAGE_DRIVER: azure_blob
+  NWI_AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+  NWI_AZURE_STORAGE_CONTAINER: nwi-data
   NWI_AZURE_STORAGE_PREFIX: ${NWI_AZURE_STORAGE_PREFIX:-local}
   NWI_LOG_JSON: "true"
   NWI_LOG_LEVEL: ${NWI_LOG_LEVEL:-INFO}
@@ -32,11 +34,15 @@ services:
       POSTGRES_USER: nwi
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nwi_local_dev_password}
     ports:
-      - "5432:5432"
+      - "${NWI_POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - nwi-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nwi -d nwi"]
+      # Force TCP via loopback: during first-run initdb the PostGIS image runs
+      # a temporary Unix-socket-only server. A socket-only pg_isready check can
+      # report healthy during that window, racing the migrate service against
+      # the temporary shutdown/restart. TCP is only available on the final server.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U nwi -d nwi"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -46,7 +52,7 @@ services:
     image: mcr.microsoft.com/azure-storage/azurite:latest
     command: "azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --location /data --skipApiVersionCheck"
     ports:
-      - "10000:10000"
+      - "${NWI_AZURITE_HOST_PORT:-10000}:10000"
     volumes:
       - nwi-azurite:/data
     healthcheck:
@@ -79,7 +85,7 @@ services:
       dockerfile: Dockerfile
     environment: *api-env
     ports:
-      - "8000:8000"
+      - "${NWI_API_HOST_PORT:-8000}:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -108,7 +114,7 @@ services:
     environment:
       NODE_ENV: production
     ports:
-      - "3000:3000"
+      - "${NWI_WEB_HOST_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy

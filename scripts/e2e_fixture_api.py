@@ -1,9 +1,10 @@
 """Deterministic synthetic fixture API for browser E2E and accessibility tests.
 
-This is **test tooling only**. It serves the synthetic fixture built by
-``tests/synthetic.py`` (GFS + ECMWF published runs, one superseded run and one
-failed run) from a throwaway data directory. It never reads the live ``data/``
-directory, never contacts providers, and must never be deployed as a service.
+This is **test tooling only**. It serves a 7-day (168 h) synthetic fixture
+built by ``tests/synthetic.py`` (GFS hourly then 3-hourly, ECMWF 3-hourly then
+6-hourly, one superseded run and one failed run) from a throwaway data
+directory. It never reads the live ``data/`` directory, never contacts
+providers, and must never be deployed as a service.
 
 Usage::
 
@@ -44,9 +45,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.data_dir
         else Path(tempfile.mkdtemp(prefix="nwi-e2e-fixture-"))
     )
-    env = build_env(data_dir)
+    env = build_env(data_dir, horizon_hours=168)
     print(
-        f"[e2e-fixture] synthetic fixture API (NOT production data) on "
+        f"[e2e-fixture] synthetic 7-day fixture API (NOT production data) on "
         f"http://{args.host}:{args.port} using {data_dir}",
         flush=True,
     )
@@ -57,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             log_level="warning",
             access_log=False,
+            timeout_keep_alive=65,
         )
     finally:
         env.client.close()

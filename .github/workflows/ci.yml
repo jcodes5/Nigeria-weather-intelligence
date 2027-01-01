@@ -118,3 +118,67 @@ jobs:
         run: docker build -f apps/web/Dockerfile --build-arg NWI_API_INTERNAL_URL=http://api:8000 -t nwi-web:ci apps/web
       - name: Validate compose file
         run: docker compose config --quiet
+      - name: Scan API/worker image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: nwi-api:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Scan web image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: nwi-web:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+  security:
+    name: Dependency security audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            packages/weather-utils/pyproject.toml
+            workers/*/pyproject.toml
+            apps/api/pyproject.toml
+      - name: Install Python dependencies and pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./packages/weather-utils[all]" -e ./workers/ingestion -e ./workers/processing -e ./workers/scheduling -e ./apps/api
+          pip install pip-audit
+      - name: Audit Python dependencies
+        run: pip-audit --skip-editable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install npm dependencies and audit
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm audit --audit-level=high
+
+  infra:
+    name: Bicep template validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Bicep templates
+        run: |
+          az bicep install
+          az bicep build --file infra/bicep/foundation.bicep --stdout > /dev/null
+          az bicep build --file infra/bicep/apps.bicep --stdout > /dev/null

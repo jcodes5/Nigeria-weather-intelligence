@@ -1,0 +1,416 @@
+name: Deploy Azure integration
+
+# Manual, OIDC-authenticated deployment of the NWI Azure integration stage.
+# No long-lived Azure credentials are stored in the repository. Configure the
+# GitHub environment secrets/variables described in docs/RUNBOOK.md section 9
+# before dispatching this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment_name:
+        description: "Deployment stage"
+        type: choice
+        default: integration
+        options:
+          - integration
+          - staging
+      location:
+        description: "Azure region (confirm service/free-tier availability first)"
+        type: string
+        default: westeurope
+      resource_group:
+        description: "Resource group name"
+        type: string
+        default: rg-nwi-integration
+      base_name:
+        description: "Short lowercase resource prefix (2-8 alphanumeric characters)"
+        type: string
+        default: nwi
+      budget_amount:
+        description: "Monthly budget amount in billing currency"
+        type: string
+        default: "25"
+      image_tag:
+        description: "Optional existing ACR image tag to redeploy (skips the image build/push step)"
+        type: string
+        default: ""
+      skip_migration:
+        description: "Skip running the migration job (use for rollback when schema changes are already applied)"
+        type: boolean
+        default: false
+      skip_pipeline_run:
+        description: "Skip triggering the initial pipeline tick job (requires existing published runs)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-deploy-${{ inputs.environment_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment_name }} (${{ inputs.location }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: azure-${{ inputs.environment_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs and required secrets
+        env:
+          STAGE: ${{ inputs.environment_name }}
+          LOCATION: ${{ inputs.location }}
+          RG: ${{ inputs.resource_group }}
+          BASE_NAME: ${{ inputs.base_name }}
+          BUDGET_AMOUNT: ${{ inputs.budget_amount }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          PG_PASSWORD: ${{ secrets.NWI_POSTGRES_ADMIN_PASSWORD }}
+          APP_DB_PASSWORD: ${{ secrets.NWI_APP_DB_PASSWORD }}
+          ALERT_EMAIL: ${{ secrets.NWI_ALERT_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_NAME" =~ ^[a-z][a-z0-9]{1,7}$ ]]; then
+            echo "::error::base_name must match ^[a-z][a-z0-9]{1,7}$"
+            exit 1
+          fi
+          if [[ ! "$STAGE" =~ ^(integration|staging)$ ]]; then
+            echo "::error::environment_name must be integration or staging"
+            exit 1
+          fi
+          if [[ ! "$BUDGET_AMOUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::budget_amount must be a positive integer"
+            exit 1
+          fi
+          if [[ -z "$LOCATION" || -z "$RG" ]]; then
+            echo "::error::location and resource_group are required"
+            exit 1
+          fi
+          missing=0
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID PG_PASSWORD APP_DB_PASSWORD ALERT_EMAIL; do
+            value="$(printenv "$name" 2>/dev/null || true)"
+            if [[ -z "$value" ]]; then
+              echo "::error::Missing required GitHub environment/repository secret: $name"
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+          if [[ ${#PG_PASSWORD} -lt 12 ]]; then
+            echo "::error::NWI_POSTGRES_ADMIN_PASSWORD must be at least 12 characters"
+            exit 1
+          fi
+          if [[ ${#APP_DB_PASSWORD} -lt 12 ]]; then
+            echo "::error::NWI_APP_DB_PASSWORD must be at least 12 characters"
+            exit 1
+          fi
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AZPSSession: false
+
+      - name: Validate Bicep templates
+        run: |
+          set -euo pipefail
+          az bicep install
+          az extension add --name containerapp --upgrade
+          az bicep build --file infra/bicep/foundation.bicep --stdout > /dev/null
+          az bicep build --file infra/bicep/apps.bicep --stdout > /dev/null
+
+      - name: Ensure resource group exists
+        env:
+          STAGE: ${{ inputs.environment_name }}
+          LOCATION: ${{ inputs.location }}
+          RG: ${{ inputs.resource_group }}
+        run: |
+          set -euo pipefail
+          if [[ "$(az group exists --name "$RG")" != "true" ]]; then
+            az group create --name "$RG" --location "$LOCATION" \
+              --tags project=nwi stage="$STAGE" managedBy=github-actions \
+              --only-show-errors
+          fi
+
+      - name: Deploy foundation resources
+        env:
+          STAGE: ${{ inputs.environment_name }}
+          LOCATION: ${{ inputs.location }}
+          RG: ${{ inputs.resource_group }}
+          BASE_NAME: ${{ inputs.base_name }}
+          BUDGET_AMOUNT: ${{ inputs.budget_amount }}
+          PG_PASSWORD: ${{ secrets.NWI_POSTGRES_ADMIN_PASSWORD }}
+          ALERT_EMAIL: ${{ secrets.NWI_ALERT_EMAIL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          BUDGET_START="$(date -u +%Y-%m-01T00:00:00Z)"
+          FOUNDATION_OUTPUT="$RUNNER_TEMP/foundation.parameters.json"
+          jq -n \
+            --arg baseName "$BASE_NAME" \
+            --arg environmentName "$STAGE" \
+            --arg location "$LOCATION" \
+            --arg postgresAdminPassword "$PG_PASSWORD" \
+            --argjson budgetAmount "$BUDGET_AMOUNT" \
+            --arg budgetStartDate "$BUDGET_START" \
+            --arg alertEmail "$ALERT_EMAIL" \
+            '{
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                "baseName": {"value": $baseName},
+                "environmentName": {"value": $environmentName},
+                "location": {"value": $location},
+                "postgresAdminPassword": {"value": $postgresAdminPassword},
+                "budgetAmount": {"value": $budgetAmount},
+                "budgetStartDate": {"value": $budgetStartDate},
+                "alertEmail": {"value": $alertEmail}
+              }
+            }' > "$FOUNDATION_OUTPUT"
+          FOUNDATION_DEPLOYMENT="nwi-foundation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          az deployment group create \
+            --resource-group "$RG" \
+            --name "$FOUNDATION_DEPLOYMENT" \
+            --template-file infra/bicep/foundation.bicep \
+            --parameters @"$FOUNDATION_OUTPUT" \
+            --only-show-errors
+          az deployment group show \
+            --resource-group "$RG" \
+            --name "$FOUNDATION_DEPLOYMENT" \
+            --query properties.outputs \
+            --output json > "$RUNNER_TEMP/foundation-outputs.json"
+          rm -f "$FOUNDATION_OUTPUT"
+
+      - name: Build and push images to ACR
+        env:
+          RG: ${{ inputs.resource_group }}
+          IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          ACR_NAME="$(jq -r '.acrName.value' "$RUNNER_TEMP/foundation-outputs.json")"
+          ACR_LOGIN_SERVER="$(jq -r '.acrLoginServer.value' "$RUNNER_TEMP/foundation-outputs.json")"
+          API_INTERNAL_URL="$(jq -r '.apiInternalUrl.value' "$RUNNER_TEMP/foundation-outputs.json")"
+          if [[ -n "$IMAGE_TAG_INPUT" ]]; then
+            DEPLOY_TAG="$IMAGE_TAG_INPUT"
+            echo "Deploying existing image tag $DEPLOY_TAG without rebuilding."
+          else
+            DEPLOY_TAG="${GITHUB_SHA::12}"
+            az acr login --name "$ACR_NAME" --only-show-errors
+            docker build --pull -f Dockerfile -t "${ACR_LOGIN_SERVER}/nwi-api:${DEPLOY_TAG}" .
+            docker push "${ACR_LOGIN_SERVER}/nwi-api:${DEPLOY_TAG}"
+            docker build --pull -f apps/web/Dockerfile \
+              --build-arg "NWI_API_INTERNAL_URL=${API_INTERNAL_URL}" \
+              -t "${ACR_LOGIN_SERVER}/nwi-web:${DEPLOY_TAG}" \
+              apps/web
+            docker push "${ACR_LOGIN_SERVER}/nwi-web:${DEPLOY_TAG}"
+          fi
+          echo "DEPLOY_TAG=$DEPLOY_TAG" >> "$GITHUB_ENV"
+          echo "ACR_LOGIN_SERVER=$ACR_LOGIN_SERVER" >> "$GITHUB_ENV"
+
+      - name: Deploy container apps and jobs
+        env:
+          STAGE: ${{ inputs.environment_name }}
+          LOCATION: ${{ inputs.location }}
+          RG: ${{ inputs.resource_group }}
+          BASE_NAME: ${{ inputs.base_name }}
+          PG_PASSWORD: ${{ secrets.NWI_POSTGRES_ADMIN_PASSWORD }}
+          APP_DB_PASSWORD: ${{ secrets.NWI_APP_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          DEPLOY_TAG="${DEPLOY_TAG:?DEPLOY_TAG was not set by the image step}"
+          ACR_LOGIN_SERVER="${ACR_LOGIN_SERVER:?ACR_LOGIN_SERVER was not set by the image step}"
+          APPS_OUTPUT="$RUNNER_TEMP/apps.parameters.json"
+          jq -n \
+            --arg baseName "$BASE_NAME" \
+            --arg environmentName "$STAGE" \
+            --arg location "$LOCATION" \
+            --arg apiImage "${ACR_LOGIN_SERVER}/nwi-api:${DEPLOY_TAG}" \
+            --arg webImage "${ACR_LOGIN_SERVER}/nwi-web:${DEPLOY_TAG}" \
+            --arg postgresAdminPassword "$PG_PASSWORD" \
+            --arg appDatabasePassword "$APP_DB_PASSWORD" \
+            --argjson foundation "$(cat "$RUNNER_TEMP/foundation-outputs.json")" \
+            '{
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                "baseName": {"value": $baseName},
+                "environmentName": {"value": $environmentName},
+                "location": {"value": $location},
+                "apiImage": {"value": $apiImage},
+                "webImage": {"value": $webImage},
+                "acrLoginServer": {"value": $foundation.acrLoginServer.value},
+                "containerEnvironmentId": {"value": $foundation.containerEnvironmentId.value},
+                "environmentDefaultDomain": {"value": $foundation.environmentDefaultDomain.value},
+                "logAnalyticsWorkspaceId": {"value": $foundation.logAnalyticsWorkspaceId.value},
+                "actionGroupId": {"value": $foundation.actionGroupId.value},
+                "postgresAdminPassword": {"value": $postgresAdminPassword},
+                "appDatabasePassword": {"value": $appDatabasePassword},
+                "postgresFqdn": {"value": $foundation.postgresFqdn.value},
+                "storageAccountUrl": {"value": $foundation.storageAccountUrl.value},
+                "storageContainerName": {"value": $foundation.storageContainerName.value},
+                "storagePrefix": {"value": $environmentName},
+                "apiIdentityId": {"value": $foundation.apiIdentityId.value},
+                "apiIdentityClientId": {"value": $foundation.apiIdentityClientId.value},
+                "webIdentityId": {"value": $foundation.webIdentityId.value}
+              }
+            }' > "$APPS_OUTPUT"
+          APPS_DEPLOYMENT="nwi-apps-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          az deployment group create \
+            --resource-group "$RG" \
+            --name "$APPS_DEPLOYMENT" \
+            --template-file infra/bicep/apps.bicep \
+            --parameters @"$APPS_OUTPUT" \
+            --only-show-errors
+          az deployment group show \
+            --resource-group "$RG" \
+            --name "$APPS_DEPLOYMENT" \
+            --query properties.outputs \
+            --output json > "$RUNNER_TEMP/apps-outputs.json"
+          rm -f "$APPS_OUTPUT"
+          echo "WEB_URL=$(jq -r '.webUrl.value' "$RUNNER_TEMP/apps-outputs.json")" >> "$GITHUB_ENV"
+          echo "MIGRATE_JOB=$(jq -r '.migrateJobName.value' "$RUNNER_TEMP/apps-outputs.json")" >> "$GITHUB_ENV"
+          echo "DB_ROLE_JOB=$(jq -r '.dbRoleJobName.value' "$RUNNER_TEMP/apps-outputs.json")" >> "$GITHUB_ENV"
+          echo "PIPELINE_JOB=$(jq -r '.pipelineJobName.value' "$RUNNER_TEMP/apps-outputs.json")" >> "$GITHUB_ENV"
+
+      - name: Run database migration job
+        if: ${{ !inputs.skip_migration }}
+        env:
+          RG: ${{ inputs.resource_group }}
+        run: |
+          set -euo pipefail
+          start_json="$(az containerapp job start --resource-group "$RG" --name "$MIGRATE_JOB" --output json --only-show-errors)"
+          execution="$(jq -r '.name // empty' <<< "$start_json")"
+          if [[ -z "$execution" ]]; then
+            execution="$(az containerapp job execution list --resource-group "$RG" --name "$MIGRATE_JOB" --query '[0].name' --output tsv --only-show-errors)"
+          fi
+          if [[ -z "$execution" ]]; then
+            echo "::error::Could not determine migration job execution name"
+            exit 1
+          fi
+          echo "Started migration execution $execution"
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            status="$(az containerapp job execution show --resource-group "$RG" --name "$MIGRATE_JOB" --job-execution-name "$execution" --query properties.status --output tsv --only-show-errors 2>/dev/null || true)"
+            echo "  migration status: ${status:-pending}"
+            case "$(echo "$status" | tr '[:upper:]' '[:lower:]')" in
+              succeeded)
+                exit 0
+                ;;
+              failed|canceled|cancelled)
+                echo "::error::Migration job execution $execution ended with status $status"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for migration job execution $execution"
+          exit 1
+
+      - name: Run database role provisioning job
+        if: ${{ !inputs.skip_migration }}
+        env:
+          RG: ${{ inputs.resource_group }}
+        run: |
+          set -euo pipefail
+          start_json="$(az containerapp job start --resource-group "$RG" --name "$DB_ROLE_JOB" --output json --only-show-errors)"
+          execution="$(jq -r '.name // empty' <<< "$start_json")"
+          if [[ -z "$execution" ]]; then
+            execution="$(az containerapp job execution list --resource-group "$RG" --name "$DB_ROLE_JOB" --query '[0].name' --output tsv --only-show-errors)"
+          fi
+          if [[ -z "$execution" ]]; then
+            echo "::error::Could not determine database role job execution name"
+            exit 1
+          fi
+          echo "Started database role provisioning execution $execution"
+          deadline=$((SECONDS + 300))
+          while (( SECONDS < deadline )); do
+            status="$(az containerapp job execution show --resource-group "$RG" --name "$DB_ROLE_JOB" --job-execution-name "$execution" --query properties.status --output tsv --only-show-errors 2>/dev/null || true)"
+            echo "  db-role status: ${status:-pending}"
+            case "$(echo "$status" | tr '[:upper:]' '[:lower:]')" in
+              succeeded)
+                exit 0
+                ;;
+              failed|canceled|cancelled)
+                echo "::error::Database role job execution $execution ended with status $status"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for database role job execution $execution"
+          exit 1
+
+      - name: Run initial pipeline tick job
+        if: ${{ !inputs.skip_pipeline_run }}
+        env:
+          RG: ${{ inputs.resource_group }}
+        run: |
+          set -euo pipefail
+          start_json="$(az containerapp job start --resource-group "$RG" --name "$PIPELINE_JOB" --output json --only-show-errors)"
+          execution="$(jq -r '.name // empty' <<< "$start_json")"
+          if [[ -z "$execution" ]]; then
+            execution="$(az containerapp job execution list --resource-group "$RG" --name "$PIPELINE_JOB" --query '[0].name' --output tsv --only-show-errors)"
+          fi
+          if [[ -z "$execution" ]]; then
+            echo "::error::Could not determine pipeline job execution name"
+            exit 1
+          fi
+          echo "Started pipeline execution $execution"
+          deadline=$((SECONDS + 3300))
+          while (( SECONDS < deadline )); do
+            status="$(az containerapp job execution show --resource-group "$RG" --name "$PIPELINE_JOB" --job-execution-name "$execution" --query properties.status --output tsv --only-show-errors 2>/dev/null || true)"
+            echo "  pipeline status: ${status:-pending}"
+            case "$(echo "$status" | tr '[:upper:]' '[:lower:]')" in
+              succeeded)
+                exit 0
+                ;;
+              failed|canceled|cancelled)
+                echo "::error::Pipeline job execution $execution ended with status $status"
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          echo "::error::Timed out waiting for pipeline job execution $execution"
+          exit 1
+
+      - name: Smoke-check deployed web origin
+        run: |
+          set -euo pipefail
+          python3 scripts/smoke_check.py --base-url "$WEB_URL" --wait-seconds 300 --expect-models gfs,ecmwf
+
+      - name: Publish deployment summary
+        if: always()
+        env:
+          STAGE: ${{ inputs.environment_name }}
+          RG: ${{ inputs.resource_group }}
+          MIGRATION_TRIGGERED: ${{ !inputs.skip_migration }}
+          DB_ROLE_TRIGGERED: ${{ !inputs.skip_migration }}
+          PIPELINE_TRIGGERED: ${{ !inputs.skip_pipeline_run }}
+        run: |
+          {
+            echo "### NWI Azure deployment (${STAGE})"
+            echo ""
+            echo "- Resource group: ${RG}"
+            if [[ -n "${WEB_URL:-}" ]]; then
+              echo "- Web URL: ${WEB_URL}"
+            fi
+            echo "- Image tag: ${DEPLOY_TAG:-not-built}"
+            echo "- Migration job triggered: ${MIGRATION_TRIGGERED}"
+            echo "- DB role provisioning job triggered: ${DB_ROLE_TRIGGERED}"
+            echo "- Pipeline job triggered: ${PIPELINE_TRIGGERED}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary parameter files
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/*.parameters.json

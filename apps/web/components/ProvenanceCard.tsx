@@ -1,5 +1,9 @@
 "use client";
 
+import {
+  cadenceDescription,
+  cadenceSegmentsLabel,
+} from "@/lib/cadence";
 import { formatWat, formatUtc } from "@/lib/format";
 import type { RunInfo } from "@/lib/types";
 
@@ -18,14 +22,14 @@ export function ProvenanceCard({
   const isPro = mode === "professional";
   const nativeHours = provenance.native_step_hours?.length ?? null;
   const frameHours = provenance.frame_lead_hours?.length ?? null;
-  const cadence =
-    provenance.native_interval_hours === 1
-      ? "1-hour steps (hourly)"
-      : provenance.native_interval_hours === 3
-        ? "3-hour steps (3-hourly)"
-        : provenance.native_interval_hours
-          ? `${provenance.native_interval_hours}-hour steps`
-          : "—";
+  const cadence = cadenceSegmentsLabel(
+    provenance.native_cadence_segments,
+    provenance.native_interval_hours,
+  );
+  const frameCadence = cadenceDescription(
+    provenance.frame_cadence_segments,
+    provenance.frame_step_hours,
+  );
 
   return (
     <section className="card provenance-card" aria-label={title ?? "Forecast provenance"}>
@@ -124,7 +128,7 @@ export function ProvenanceCard({
               <dt>Native / map steps</dt>
               <dd>
                 {nativeHours ?? "—"} native steps · {frameHours ?? "—"} map frames
-                {provenance.frame_step_hours ? ` (every ${provenance.frame_step_hours} h)` : ""}
+                {frameCadence ? ` (${frameCadence})` : ""}
               </dd>
             </div>
             {provenance.source_variables ? (

@@ -1,5 +1,11 @@
 // Shared API response types for the NWI web application.
 
+export interface CadenceSegment {
+  start_lead_hours: number;
+  end_lead_hours: number;
+  interval_hours: number;
+}
+
 export interface Freshness {
   status: "current" | "delayed" | "stale" | string;
   label: string;
@@ -39,8 +45,11 @@ export interface RunInfo {
   processing_version: string;
   lead_hours: number | null;
   native_step_hours?: number[] | null;
+  native_cadence_segments?: CadenceSegment[] | null;
   frame_step_hours?: number;
   frame_lead_hours?: number[] | null;
+  frame_cadence_segments?: CadenceSegment[] | null;
+  frame_step_note?: string | null;
   valid_from?: string | null;
   valid_to?: string | null;
   freshness: Freshness;
@@ -169,7 +178,10 @@ export interface FramesResponse {
   frames: FrameInfo[];
   frame_count: number;
   frame_step_hours: number;
+  frame_cadence_segments?: CadenceSegment[];
+  frame_step_note?: string | null;
   native_interval_hours: number;
+  native_cadence_segments?: CadenceSegment[];
   native_step_hours: number[];
   grid: GridMeta;
   layers: LayerMeta[];
@@ -251,8 +263,10 @@ export interface CompareModelInfo {
   run_id: string;
   init_time: string;
   native_interval_hours: number;
+  native_cadence_segments?: CadenceSegment[];
   native_step_hours: number[];
   frame_step_hours: number;
+  frame_cadence_segments?: CadenceSegment[];
   frame_lead_hours: number[];
   freshness: Freshness;
 }
@@ -322,6 +336,8 @@ export interface OverviewResponse {
   grid: GridMeta | null;
   frame_lead_hours: number[] | null;
   frame_step_hours: number | null;
+  frame_cadence_segments?: CadenceSegment[] | null;
+  frame_step_note?: string | null;
   provenance: RunInfo;
 }
 
@@ -386,6 +402,7 @@ export interface HourlyResponse {
   location: LocationResult;
   cadence_hours: number;
   cadence_minutes: number;
+  cadence_segments?: CadenceSegment[];
   hourly_complete: boolean;
   step_count: number;
   series: HourlyEntry[];
@@ -430,6 +447,7 @@ export interface DailyResponse {
   days: DailyDay[];
   day_count: number;
   sampling_cadence_hours: number;
+  sampling_cadence_segments?: CadenceSegment[];
   sampling_note: string;
   precipitation_note: string;
   units: Record<string, string>;
@@ -447,6 +465,7 @@ export interface PointCurrent {
   wind_direction_10m: number | null;
   precipitation_interval_mm: number | null;
   precipitation_3h?: number | null;
+  interval_hours?: number | null;
 }
 
 export interface PointResponse {
@@ -461,6 +480,7 @@ export interface PointResponse {
     first_valid_time: string;
     last_valid_time: string;
     cadence_hours: number;
+    cadence_segments?: CadenceSegment[];
   };
   provenance: RunInfo;
   meta: Record<string, unknown>;

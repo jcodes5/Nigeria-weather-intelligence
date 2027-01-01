@@ -88,6 +88,9 @@ class _FakeDownload:
     def readall(self) -> bytes:
         return self._data
 
+    def readinto(self, stream: Any) -> int:
+        return stream.write(self._data)
+
 
 class _FakeBlobClient:
     def __init__(self, container: "_FakeContainerClient", name: str):
@@ -107,11 +110,6 @@ class _FakeBlobClient:
         if self.name not in self.container.blobs:
             raise FileNotFoundError(self.name)
         return _FakeDownload(self.container.blobs[self.name])
-
-    def download_to_filename(self, filename: str) -> None:
-        if self.name not in self.container.blobs:
-            raise FileNotFoundError(self.name)
-        Path(filename).write_bytes(self.container.blobs[self.name])
 
     def exists(self) -> bool:
         return self.name in self.container.blobs

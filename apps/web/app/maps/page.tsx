@@ -11,6 +11,10 @@ import { useApp } from "@/components/Providers";
 import { FreshnessBadge } from "@/components/StatusBadge";
 import { WeatherMap, type WeatherField } from "@/components/WeatherMap";
 import { useApi } from "@/lib/api";
+import {
+  cadenceDescription,
+  cadenceShortLabel,
+} from "@/lib/cadence";
 import { formatUtc, formatWat, formatWatTime } from "@/lib/format";
 import { usePrefersReducedMotion } from "@/lib/usePrefersReducedMotion";
 import type {
@@ -208,6 +212,14 @@ export default function MapsPage() {
 
   const availability = frames.data?.layer_availability?.[layerId];
   const availCount = availability?.available_frame_lead_hours.length ?? 0;
+  const frameCadenceSegments =
+    frames.data?.frame_cadence_segments ?? provenanceSingle?.frame_cadence_segments ?? null;
+  const frameCadenceFallback =
+    frames.data?.frame_step_hours ?? provenanceSingle?.frame_step_hours ?? 3;
+  const frameCadenceText = cadenceDescription(frameCadenceSegments, frameCadenceFallback);
+  const frameCadenceShort = cadenceShortLabel(frameCadenceSegments, frameCadenceFallback);
+  const lastFrameLead =
+    singleFrames.length > 0 ? singleFrames[singleFrames.length - 1].lead_hours : null;
   const layerTitle = layerMeta?.display_name ?? LAYER_FALLBACK_LABELS[layerId] ?? layerId;
   const windLayer = layerId === "wind_speed_10m" && Boolean(layerMeta?.companion);
 
@@ -246,12 +258,13 @@ export default function MapsPage() {
   return (
     <div className="container page">
       <div className="page-head">
-        <span className="eyebrow">Interactive forecast maps · 3-hourly frames</span>
+        <span className="eyebrow">Interactive forecast maps · native-cadence frames</span>
         <h1 className="page-title">Maps</h1>
         <p className="lead">
-          Explore 48 hours of temperature, rainfall, wind and humidity across Nigeria from NOAA GFS
-          and ECMWF IFS. Scrub or play the timeline, switch layers, or compare both models on the
-          same valid times. Every frame is labelled with lead time, valid time and provenance.
+          Explore temperature, rainfall, wind and humidity across Nigeria from NOAA GFS and ECMWF
+          IFS over the published forecast horizon (up to 7 days). Scrub or play the timeline, switch
+          layers, or compare both models on the same valid times. Every frame is labelled with lead
+          time, valid time and provenance.
         </p>
       </div>
 
@@ -411,14 +424,22 @@ export default function MapsPage() {
                 <span
                   key={frame.valid_time}
                   className={`timeline__tick${missingTicks.has(index) ? " timeline__tick--missing" : ""}`}
-                  style={{ left: `${totalFrames > 1 ? (index / (totalFrames - 1)) * 100 : 0}%` }}
+                  style={{
+                    left: `${
+                      lastFrameLead && lastFrameLead > 0
+                        ? Math.min(100, Math.max(0, (frame.lead_hours / lastFrameLead) * 100))
+                        : totalFrames > 1
+                          ? (index / (totalFrames - 1)) * 100
+                          : 0
+                    }%`,
+                  }}
                 />
               ))}
             </div>
             <p className="timeline__note">
               {reducedMotion
                 ? "Reduced-motion preference detected: automatic playback is disabled. Use the slider, arrow buttons or keyboard to step through frames."
-                : "Frames advance every 3 hours (lead 0–48 h). Amber ticks mark frames where this layer is unavailable."}{" "}
+                : `Frames follow the native schedule (${frameCadenceText}). Amber ticks mark frames where this layer is unavailable.`}{" "}
               {availability
                 ? `Layer available for ${availCount} of ${totalFrames} frames${
                     availability.missing_frame_lead_hours.length > 0
@@ -501,10 +522,10 @@ export default function MapsPage() {
             <p className="timeline__note">
               {reducedMotion
                 ? "Reduced-motion preference detected: automatic playback is disabled. Step through common valid times with the slider."
-                : "Comparison uses valid times common to both models' latest published runs (3-hourly frames)."}{" "}
+                : "Comparison uses valid times common to both models' latest published runs (common native map frames)."}{" "}
               Lead times differ because the models were initialised at different times.
               {layerId === "precipitation_3h"
-                ? " GFS has no accumulation at lead 0 h, so the first common frame has only ECMWF rainfall."
+                ? " GFS has no accumulation at lead 0 h, so the first common frame has only ECMWF rainfall; ECMWF 6-hourly late steps also have no exact 3-hour total."
                 : ""}
             </p>
           </div>
@@ -536,7 +557,7 @@ export default function MapsPage() {
           title="Latest runs are not comparable"
           message={
             compare.data.comparison_note ||
-            "The latest published runs of GFS and ECMWF do not share identical grids or common 3-hourly valid times."
+            "The latest published runs of GFS and ECMWF do not share identical grids or common native map frames."
           }
           action={
             <button type="button" className="btn btn--secondary" onClick={() => changeModel("gfs")}>
@@ -551,7 +572,7 @@ export default function MapsPage() {
       compareTimes.length === 0 ? (
         <EmptyBlock
           title="No common valid times"
-          message="The two models share no common 3-hourly valid times within their current horizons."
+          message="The two models share no common native map-frame valid times within their current horizons."
         />
       ) : null}
 
@@ -643,13 +664,14 @@ export default function MapsPage() {
                 <h3 className="card__title">Reading this map</h3>
                 <ul className="note-list">
                   <li>
-                    <strong>3-hourly frames only.</strong> Lead 0, 3, 6 … 48 h are shown. Values
-                    between frames are not implied.
+                    <strong>Native frames only ({frameCadenceShort}).</strong> The timeline follows
+                    each model&apos;s native step schedule ({frameCadenceText}); values between
+                    frames are not implied.
                   </li>
                   <li>
                     <strong>{layerId === "precipitation_3h" ? "Accumulation, not rate." : "Model field."}</strong>{" "}
                     {layerId === "precipitation_3h"
-                      ? "Colours show rainfall accumulated over the 3 hours ending at the valid time. The initialisation frame (lead 0 h) has no accumulation and is transparent."
+                      ? "Colours show rainfall accumulated over the 3 hours ending at the valid time. The initialisation frame (lead 0 h) has no accumulation, and ECMWF 6-hourly late steps have no exact 3-hour total; those frames are transparent."
                       : layerMeta?.provenance_note}
                   </li>
                   <li>

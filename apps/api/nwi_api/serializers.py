@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from nwi_core.cadence import cadence_segments
 from nwi_core.config import Settings
 from nwi_core.db import ForecastRun, Location, State
 from nwi_core.provenance import (
@@ -54,8 +55,12 @@ def serialize_run_summary(
         "processing_version": run.processing_version,
         "lead_hours": run.lead_hours,
         "native_step_hours": run.native_steps,
+        "native_cadence_segments": cadence_segments(run.native_steps or []),
+        "native_interval_hours": meta.get("native_interval_hours"),
         "frame_step_hours": meta.get("frame_step_hours", 3),
         "frame_lead_hours": run.map_steps,
+        "frame_cadence_segments": cadence_segments(run.map_steps or []),
+        "frame_step_note": meta.get("frame_step_note"),
         "valid_from": iso_utc(init + timedelta(hours=min(steps))) if steps else None,
         "valid_to": iso_utc(init + timedelta(hours=max(steps))) if steps else None,
         "freshness": fresh,
